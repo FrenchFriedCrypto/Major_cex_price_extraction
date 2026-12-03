@@ -137,6 +137,33 @@ sudo systemctl status futures-collector.service
 sudo journalctl -u futures-collector.service -f
 ```
 
+### Alternative: run in a detached tmux session
+
+For manual operation instead of systemd, install tmux (`sudo apt install tmux`)
+and run as the same non-root SSH user from the VM checkout, after the same
+migration/deployment preflight and cutover checks above:
+
+```bash
+python3 deploy/run_tmux.py start
+python3 deploy/run_tmux.py status
+python3 deploy/run_tmux.py attach
+# Detach without stopping: Ctrl+B, then D.
+python3 deploy/run_tmux.py logs   # recent pane history, not a persistent log
+python3 deploy/run_tmux.py stop   # requests graceful shutdown; wait for exit
+```
+
+The single `futures-collector` session runs `futures_collector.py run-collector`
+using the checkout's `.venv`, config and persistent rate-limit state. It already
+handles all configured exchanges, candle intervals, discovery, repairs and
+archive maintenance; no per-exchange or separate maintenance process is needed.
+The runner refuses to launch while the systemd service or default legacy tmux
+sessions are active. Stop any other manually launched legacy collectors before
+cutover as well. Do not run the old `01_00_run_kline_tmux.sh` alongside it.
+Repeated starts do not create another session. tmux survives SSH logout, but
+does not automatically restart the collector after a crash or VM reboot; use
+systemd for unattended production supervision. The status command reports the
+pane, not collector health; use `collector-status` and `sample` below for that.
+
 From a separate shell as the SSH user (set `PY`, `APP`, `CFG`, `STATE` and the
 rate-limit environment as above):
 

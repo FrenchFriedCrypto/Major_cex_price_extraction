@@ -1,0 +1,101 @@
+"""Check the launcher contract without a live tmux server or collector data."""
+
+import importlib.util
+from pathlib import Path
+import subprocess
+import unittest
+from unittest.mock import patch
+
+
+spec = importlib.util.spec_from_file_location(
+    "run_tmux", Path(__file__).resolve().parents[1] / "deploy/run_tmux.py")
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+
+
+class TmuxRunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = runner.REPO / "collector checkout"
+        self.python = self.repo / ".venv/bin/python"
+        self.addCleanup(patch.stopall)
+        patch.object(runner, "REPO", self.repo).start()
+        self.is_file = patch.object(Path, "is_file", return_value=True).start()
+        patch.object(runner.os, "geteuid", return_value=1000, create=True).start()
+        patch.object(runner.os, "access", return_value=True).start()
+        patch.object(runner.shutil, "which", return_value="available").start()
+        self.run = patch.object(runner.subprocess, "run", side_effect=self.command).start()
+        self.calls = []
+        self.sessions = []
+        self.service = "inactive"
+        self.preflight_status = 0
+        self.exit_on_start = False
+
+    def command(self, args, **kwargs):
+        self.calls.append((args, kwargs))
+        code, output = 0, ""
+        if args[:2] == ["tmux", "has-session"]:
+            code = int(runner.SESSION not in self.sessions)
+        elif args[:2] == ["tmux", "list-sessions"]:
+            output = "\n".join(self.sessions)
+        elif args[0] == "systemctl":
+            output = self.service + "\n"
+        elif args[-1] == "preflight":
+            code = self.preflight_status
+        elif args[:2] == ["tmux", "new-session"] and not self.exit_on_start:
+            self.sessions.append(runner.SESSION)
+        if code and kwargs.get("check"):
+            raise subprocess.CalledProcessError(code, args)
+        return subprocess.CompletedProcess(args, code, output, "")
+
+    def test_start_preflights_and_launches_one_unified_collector(self):
+        self.assertEqual(runner.main([]), 0)
+        preflight, launch = [call for call in self.calls if call[0][-1] in {"preflight", "run-collector"}]
+        self.assertEqual(preflight[0][0], str(self.python))
+        self.assertEqual(preflight[1]["cwd"], self.repo)
+        self.assertIn(str(self.repo / "get_futures_data/collector.toml"), launch[0])
+        self.assertIn(f"FUTURES_RATE_LIMIT_STATE_DIR={self.repo / '.futures_rate_limits'}", launch[0])
+        self.assertEqual(launch[0][-7:], [str(self.python), "-u", "-B",
+                         str(self.repo / "get_futures_data/futures_collector.py"),
+                         "--config", str(self.repo / "get_futures_data/collector.toml"), "run-collector"])
+        self.assertEqual(runner.main(["start"]), 0)
+        self.assertEqual(sum(args[:2] == ["tmux", "new-session"] for args, _ in self.calls), 1)
+
+    def test_refuses_active_systemd_or_legacy_collectors(self):
+        self.service = "activating"
+        self.assertEqual(runner.main(["start"]), 1)
+        self.service = "inactive"
+        self.sessions = ["futures-klines-bybit"]
+        self.assertEqual(runner.main(["start"]), 1)
+        self.assertFalse(any(args[-1] == "run-collector" for args, _ in self.calls))
+
+    def test_preflight_failure_prevents_start(self):
+        self.preflight_status = 1
+        self.assertEqual(runner.main(["start"]), 1)
+        self.assertFalse(any(args[-1] == "run-collector" for args, _ in self.calls))
+
+    def test_immediate_exit_reports_failure(self):
+        self.exit_on_start = True
+        self.assertEqual(runner.main(["start"]), 1)
+
+    def test_missing_virtual_environment(self):
+        self.is_file.return_value = False
+        self.assertEqual(runner.main(["start"]), 1)
+        self.assertFalse(any(args[-1] == "preflight" for args, _ in self.calls))
+
+    def test_missing_session_and_graceful_stop(self):
+        self.assertEqual(runner.main(["status"]), 0)
+        self.assertEqual(runner.main(["attach"]), 1)
+        self.assertEqual(runner.main(["logs"]), 1)
+        self.sessions = [runner.SESSION]
+        self.assertEqual(runner.main(["status"]), 0)
+        self.assertEqual(self.calls[-1][0][:2], ["tmux", "display-message"])
+        self.assertEqual(runner.main(["stop"]), 0)
+        self.assertEqual(self.calls[-1][0], ["tmux", "send-keys", "-t", runner.TARGET, "C-c"])
+        self.assertEqual(runner.main(["logs"]), 0)
+        self.assertEqual(self.calls[-1][0][:2], ["tmux", "capture-pane"])
+        self.assertEqual(runner.main(["attach"]), 0)
+        self.assertEqual(self.calls[-1][0], ["tmux", "attach-session", "-t", f"={runner.SESSION}"])
+
+
+if __name__ == "__main__":
+    unittest.main()
