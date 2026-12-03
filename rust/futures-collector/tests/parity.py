@@ -188,7 +188,6 @@ def main():
         work = Path(d)
         config = work / "config.toml"
         config.write_text((REPO / "get_futures_data/collector.toml").read_text(encoding="utf8").replace(
-            '["bybit", "mexc", "bitget"]', '["bybit", "mexc", "bitget", "hyperliquid"]').replace(
             'audit_partitions_per_job = 8', 'audit_partitions_per_job = 1').replace(
             'audit_series_per_job = 128', 'audit_series_per_job = 1'), encoding="utf8")
         py_root, rs_root = work / "py", work / "rs"
@@ -202,7 +201,7 @@ def main():
         assert verified["rows"] == row_count
         assert run(binary, config, rs_root, "verify-snapshot")["rows"] == row_count
         # Python's downloader protocol accepts the exact Rust manifest format.
-        sys.path.insert(0, str(REPO.parent))
+        sys.path.insert(0, str(REPO))
         from download_price_history import manifest_files
         manifest = json.loads((rs_root / "metadata/published_manifest.json").read_bytes())
         assert sum(f["row_count"] for f in manifest_files(manifest)) == row_count

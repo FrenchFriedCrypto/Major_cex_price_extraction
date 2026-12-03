@@ -175,9 +175,9 @@ for interval in intervals:
         print(f"Unsupported interval: {interval}. Skipping.")
         continue
 
-    output_folder = f'{interval}_orangex'
+    output_folder = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "deprecated-price-output", f'{interval}_orangex')
     os.makedirs(output_folder, exist_ok=True)
-    symbols_csv_path = '../Symbols/futures/orangex_symbols.csv'
+    symbols_csv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "Symbols", "futures", "orangex_symbols.csv")
 
     with open(symbols_csv_path, 'r') as symbols_csv:
         symbols_reader = csv.reader(symbols_csv)

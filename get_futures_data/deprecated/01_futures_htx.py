@@ -161,10 +161,10 @@ days_gap_mapping = {
 
 # Loop through intervals and process symbols
 for interval in intervals:
-    output_folder = f'{interval}_htx'
+    output_folder = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "deprecated-price-output", f'{interval}_htx')
     os.makedirs(output_folder, exist_ok=True)
 
-    symbols_csv_path = 'Symbols/futures/htx_symbols.csv'
+    symbols_csv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "Symbols", "futures", "htx_symbols.csv")
     with open(symbols_csv_path, 'r') as symbols_csv:
         symbols_reader = csv.reader(symbols_csv)
         symbols = [row[0] for row in symbols_reader]

@@ -26,7 +26,7 @@ retirement pins and lock contention, and verified backup/restore of the isolated
 
 | Area | Rust implementation |
 | --- | --- |
-| Configuration | Python TOML keys/defaults, validated native intervals, bounds, timezone and conservative exchange caps. Default enablement remains Bybit/MEXC/Bitget 5m+4h; Hyperliquid opt-in. |
+| Configuration | Python TOML keys/defaults, validated native intervals, bounds, timezone and conservative exchange caps. Default enablement is Bybit/MEXC/Bitget/Hyperliquid 5m+4h. |
 | Providers | Native Bybit, MEXC, Bitget and Hyperliquid discovery and candle request/response adapters, complete Bybit pagination, strict quote turnover for the first three and native Hyperliquid volume. |
 | Networking | Reqwest pooled HTTP, bounded Tokio workers, separate MEXC detail limit, rolling weighted rates with Python-compatible persistent JSON/locks, conservative Hyperliquid 104-weight pre-reservation/refund, shared cooldowns and typed outcomes. |
 | State | Python schema-v4 SQLite (WAL/FULL) including transactional discovery, confirmation of suspicious universes, suspect/delisted/relisted lifecycles, imported identity mapping, hot revisions and merged exact coverage. |
@@ -111,22 +111,24 @@ From this crate (use `.exe` on Windows):
 
 ```powershell
 target/debug/futures-collector.exe check-config
-target/debug/futures-collector.exe --config tests/fixtures/config.toml --data-directory data/replay-demo replay --initialize --fixture tests/fixtures/provider_replay.json
-target/debug/futures-collector.exe --config tests/fixtures/config.toml --data-directory data/replay-demo status
-target/debug/futures-collector.exe --config tests/fixtures/config.toml --data-directory data/replay-demo verify-snapshot
-target/debug/futures-collector.exe --config tests/fixtures/config.toml --data-directory data/replay-demo audit-once
-target/debug/futures-collector.exe --config tests/fixtures/config.toml --data-directory data/replay-demo retirement-plan
-target/debug/futures-collector.exe --config tests/fixtures/config.toml --data-directory data/replay-demo backup --destination data/replay-demo-backup
-target/debug/futures-collector.exe --config tests/fixtures/config.toml verify-backup --backup data/replay-demo-backup
-target/debug/futures-collector.exe --config tests/fixtures/config.toml restore-backup --backup data/replay-demo-backup --destination data/replay-demo-restored
+target/debug/futures-collector.exe --config tests/fixtures/config.toml --data-directory ../../data/rust-replay-demo replay --initialize --fixture tests/fixtures/provider_replay.json
+target/debug/futures-collector.exe --config tests/fixtures/config.toml --data-directory ../../data/rust-replay-demo status
+target/debug/futures-collector.exe --config tests/fixtures/config.toml --data-directory ../../data/rust-replay-demo verify-snapshot
+target/debug/futures-collector.exe --config tests/fixtures/config.toml --data-directory ../../data/rust-replay-demo audit-once
+target/debug/futures-collector.exe --config tests/fixtures/config.toml --data-directory ../../data/rust-replay-demo retirement-plan
+target/debug/futures-collector.exe --config tests/fixtures/config.toml --data-directory ../../data/rust-replay-demo backup --destination ../../data/rust-replay-demo-backup
+target/debug/futures-collector.exe --config tests/fixtures/config.toml verify-backup --backup ../../data/rust-replay-demo-backup
+target/debug/futures-collector.exe --config tests/fixtures/config.toml restore-backup --backup ../../data/rust-replay-demo-backup --destination ../../data/rust-replay-demo-restored
 ```
 
 Use a **new** replay directory for each scenario from the beginning; do not
 replay old discovery timestamps into an already populated state. The fixture
 config enables all four exchanges only to exercise the offline adapters. The
-normal TOML defaults to three exchanges. The command arguments `--config` and
-`--data-directory` share the Python semantics. `publish`, `recover`, `prune-hot`
-and `request-snapshot` are available only in Rust replay roots. Read-only `status`
+normal TOML also defaults to all four exchanges. Default Rust replay storage is the repository-root `data/rust-replay` (not
+the live Python archive `data/collector`). See [storage layout](../../STORAGE_LAYOUT.md).
+The command arguments `--config` and `--data-directory` share the Python
+semantics. `publish`, `recover`, `prune-hot` and `request-snapshot` are available
+only in Rust replay roots. Read-only `status`
 can inspect the full Python migration without independently verifying its price
 files; `verify-snapshot` requires a committed snapshot and hashes its files.
 `audit-preview` is bounded and read-only, including on Python catalogs.

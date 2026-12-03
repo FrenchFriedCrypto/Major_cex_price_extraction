@@ -1,6 +1,9 @@
 # Linux Python collector deployment and acceptance
 
-The service is **not** enabled automatically. Deploy only after the complete
+The service is **not** enabled automatically. All persistent collector data,
+code, configuration and the Python environment now live under this repository
+checkout on both Windows and Linux. Only the systemd unit and OS journal are
+host-managed. Deploy only after the complete
 local migration has been independently verified and activated; keep the legacy
 databases, old launcher and backups until Python acceptance is signed off.
 Never run both legacy and new collectors against the same exchange budgets.
@@ -26,6 +29,11 @@ unchanged source fingerprints; no bypass is provided. Activation does not start
 the service or alter the original databases. The runtime TOML above is solely
 for the Windows migration (6 GiB / four threads); the service uses the normal
 config with an initially conservative archive memory limit.
+The explicit `../Strategies/data/futures` source in these three commands is
+intentional for this existing stage: its frozen inventory records that original
+path and its fingerprints. New legacy collectors and new migration stages use
+`data/legacy-prices/futures` inside the repository. Do not move or change the
+original 43 databases before verifying and activating this existing stage.
 
 ## 2. Prepare a Linux host
 
@@ -36,29 +44,33 @@ retained generations. The staged referenced price Parquet files alone occupy
 about 11.52 GiB, not including operational reserves, backups or transient files.
 Start with at least the plan's storage headroom and measure actual usage.
 
-Use the **existing non-root SSH account configured in `connect_vm.py`** for
+Use the **existing non-root SSH account configured in the local, ignored `connect_vm.py`** for
 both the collector service and Windows downloader. This is intentional: snapshot
 requests/pins and atomic manifests (owner-only files) have the same owner. Do
 not copy SSH secrets into code, config, the VM or logs. Keep the repository and
 runtime data separate.
 
-Copy the Python repository source (not the local `data/`, `.env`, downloaded
-files or caches) to the VM. Run from the repository on Linux:
+Clone or copy the repository source (not the local `data/`, `.env`,
+`connect_vm.py`, downloaded files or caches) to the VM, owned by the SSH user.
+Run from that repository on Linux:
 
 ```bash
-sudo bash deploy/install-linux.sh <existing-ssh-user>
+sudo bash deploy/install-linux.sh "$(whoami)"
 sudo systemctl cat futures-collector.service
 ```
 
-The installer installs Python source in `/opt/futures-collector/app`, a virtual
-environment in `/opt/futures-collector/venv`, the config in
-`/etc/futures-collector/collector.toml`, and a systemd unit. It refuses to
-overwrite an existing installation/config or change another user's data
-ownership. It runs `systemd-analyze verify` and reloads systemd definitions, but
-does **not** start or enable the service. Inspect/edit configuration before
-cutover; the systemd sandbox allows writes only to `/var/lib/futures-collector`.
-Default live collection remains Bybit/MEXC/Bitget with native 5m and 4h;
-historical Hyperliquid is retained but live Hyperliquid remains opt-in.
+The installer uses the existing source checkout, its `.venv`, config
+`get_futures_data/collector.toml`, and a systemd unit referencing the absolute
+checkout path. It refuses to overwrite an existing unit or change another
+user's ownership. It runs `systemd-analyze verify` and reloads systemd
+definitions, but does **not** start or enable the service. Inspect/edit
+configuration before cutover; service writes are restricted to
+`data/collector` and `.futures_rate_limits` in the checkout. An existing
+installation using `/opt`, `/etc` and `/var/lib` is not automatically moved or
+modified; stop and back it up before a separately controlled upgrade.
+Default live collection is Bybit/MEXC/Bitget/Hyperliquid with native 5m and 4h;
+Hyperliquid is enabled at the owner's request, with its existing conservative
+weighted rate budget and documented history limit. Linux acceptance is still required.
 The service sets `FUTURES_RATE_LIMIT_STATE_DIR` to a persistent, separate path.
 
 **Measured archive RAM note for VM acceptance:** the real 8,647,550-row MEXC
@@ -80,8 +92,9 @@ in PowerShell from the repository (substitute the existing SSH destination):
 ```powershell
 $Stage = (Resolve-Path data/migration-full-20261202).Path
 $Vm = '<existing-ssh-user>@<existing-vm-host>'
-ssh $Vm 'umask 077; mkdir /var/lib/futures-collector/incoming-20261202'
-scp -r "$Stage/futures" "$Stage/legacy" "$Stage/metadata" "${Vm}:/var/lib/futures-collector/incoming-20261202/"
+$RemoteRepo = '/home/<existing-ssh-user>/AData/Major_cex_price_extraction'  # actual absolute checkout path
+ssh $Vm "umask 077; mkdir '$RemoteRepo/data/incoming-20261202'"
+scp -r "$Stage/futures" "$Stage/legacy" "$Stage/metadata" "${Vm}:$RemoteRepo/data/incoming-20261202/"
 ```
 
 `staging/` is intentionally excluded (it may contain abandoned scratch files).
@@ -90,14 +103,16 @@ same three directories. Keep the local original and the activated baseline as
 backups. On the VM as that SSH user:
 
 ```bash
-PY=/opt/futures-collector/venv/bin/python
-APP=/opt/futures-collector/app/get_futures_data
-CFG=/etc/futures-collector/collector.toml
-STATE=/var/lib/futures-collector
-export FUTURES_RATE_LIMIT_STATE_DIR="$STATE/rate-limits"
+# From the Major_cex_price_extraction checkout on the VM:
+REPO=$(pwd -P)
+PY="$REPO/.venv/bin/python"
+APP="$REPO/get_futures_data"
+CFG="$APP/collector.toml"
+STATE="$REPO/data"
+export FUTURES_RATE_LIMIT_STATE_DIR="$REPO/.futures_rate_limits"
 "$PY" "$APP/collector_deploy.py" --config "$CFG" --data-directory "$STATE/incoming-20261202" --verify-snapshot preflight
 # Only after successful preflight, and only if the final directory is absent:
-test ! -e "$STATE/data" && test ! -L "$STATE/data" && mv -- "$STATE/incoming-20261202" "$STATE/data"
+test ! -e "$STATE/collector" && test ! -L "$STATE/collector" && mv -- "$STATE/incoming-20261202" "$STATE/collector"
 "$PY" "$APP/collector_deploy.py" --config "$CFG" preflight
 ```
 
@@ -111,7 +126,7 @@ exists, stop and audit its identity; do not overwrite it.
 ## 4. Controlled cutover and live smoke test
 
 Check the actual VM SSH connection (`python download_price_history.py --dry-run`
-from Windows AData), access to each enabled exchange, and local time/NTP. Keep
+from the Windows repository), access to each enabled exchange, and local time/NTP. Keep
 the previous job available, but stop its actual running schedule/launcher
 before starting the new collector so it cannot double API load. Starting the
 service **is** the live cutover; do not start before preflight succeeds.
@@ -138,11 +153,14 @@ review request/cooldown counters, persistent gaps and latest candle lag. Do not
 compensate for failed connectivity by increasing the rate limits. On Windows:
 
 ```powershell
-python download_price_history.py --dry-run --remote-dir /var/lib/futures-collector/data
-python download_price_history.py --remote-dir /var/lib/futures-collector/data
-python download_price_history.py --remote-dir /var/lib/futures-collector/data
+python download_price_history.py --dry-run
+python download_price_history.py
+python download_price_history.py
 ```
 
+The downloader auto-discovers the repository's `data/collector`; use
+`--remote-dir /absolute/VM/checkout/data/collector` if multiple archives exist.
+The Windows mirror defaults to `data/data_vm` inside the local checkout.
 Check the first committed transfer and the second incremental transfer, including
 fresh snapshot status, manifest hashes and no duplicate/obsolete active files.
 

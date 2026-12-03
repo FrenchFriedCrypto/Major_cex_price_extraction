@@ -48,7 +48,9 @@ except ImportError:
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SYMBOLS_DIR = PROJECT_ROOT / "Symbols" / "futures"
 DELISTED_DIR_NAME = "Delisted"
-STRATEGIES_DATA_DIR = PROJECT_ROOT.parent / "Strategies" / "data"
+# Keep raw legacy collectors separate from the committed Parquet archive and
+# from mirrors, even when launched from another working directory.
+STRATEGIES_DATA_DIR = PROJECT_ROOT / "data" / "legacy-prices"
 FUTURES_DATA_DIR = STRATEGIES_DATA_DIR / "futures"
 HEADERS = {"Accept": "application/json", "Content-Type": "application/json"}
 OUTPUT_COLUMNS = ["Open time", "Open", "High", "Low", "Close", "Volume", "Close time"]

@@ -8,15 +8,13 @@ StartLimitBurst=3
 [Service]
 Type=exec
 User=@COLLECTOR_USER@
-WorkingDirectory=/opt/futures-collector/app
+WorkingDirectory="@REPO@"
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
-Environment=FUTURES_RATE_LIMIT_STATE_DIR=/var/lib/futures-collector/rate-limits
-StateDirectory=futures-collector
-StateDirectoryMode=0700
+Environment="FUTURES_RATE_LIMIT_STATE_DIR=@REPO@/.futures_rate_limits"
 UMask=0077
-ExecStartPre=/opt/futures-collector/venv/bin/python /opt/futures-collector/app/get_futures_data/collector_deploy.py --config /etc/futures-collector/collector.toml preflight
-ExecStart=/opt/futures-collector/venv/bin/python /opt/futures-collector/app/get_futures_data/futures_collector.py --config /etc/futures-collector/collector.toml run-collector
+ExecStartPre="@REPO@/.venv/bin/python" "@REPO@/get_futures_data/collector_deploy.py" --config "@REPO@/get_futures_data/collector.toml" preflight
+ExecStart="@REPO@/.venv/bin/python" "@REPO@/get_futures_data/futures_collector.py" --config "@REPO@/get_futures_data/collector.toml" run-collector
 Restart=on-failure
 RestartSec=20
 KillSignal=SIGTERM
@@ -25,8 +23,10 @@ TimeoutStopSec=15min
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/var/lib/futures-collector
+# The checkout may live in the SSH user's home; read-only protection plus
+# these explicit writable paths retains the service's filesystem boundary.
+ProtectHome=read-only
+ReadWritePaths="@REPO@/data/collector" "@REPO@/.futures_rate_limits"
 StandardOutput=journal
 StandardError=journal
 

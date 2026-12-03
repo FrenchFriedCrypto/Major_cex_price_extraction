@@ -153,7 +153,7 @@ def load_config(path: Path, *, data_directory: Path | None = None) -> CollectorC
         "revision_enabled", "month_end_grace_seconds", "audit_enabled",
         "audit_cadence_seconds", "audit_partitions_per_job", "audit_series_per_job",
     ))
-    exchanges = _strings(collector.get("exchanges", ["bybit", "mexc", "bitget"]), "exchanges")
+    exchanges = _strings(collector.get("exchanges", ["bybit", "mexc", "bitget", "hyperliquid"]), "exchanges")
     intervals = _strings(collector.get("intervals", ["5m", "4h"]), "intervals")
     for exchange in exchanges:
         if exchange not in NATIVE_INTERVALS:

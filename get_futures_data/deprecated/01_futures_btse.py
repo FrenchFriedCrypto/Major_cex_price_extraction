@@ -253,10 +253,10 @@ for interval in intervals:
         print(f"Unsupported interval: {interval}. Skipping.")
         continue
 
-    output_folder = f'{interval}_btse'
+    output_folder = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "deprecated-price-output", f'{interval}_btse')
     os.makedirs(output_folder, exist_ok=True)
 
-    symbols_csv_path = 'Symbols/futures/btse_symbols.csv'
+    symbols_csv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "Symbols", "futures", "btse_symbols.csv")
     if not os.path.exists(symbols_csv_path):
         print(f"Symbols CSV file '{symbols_csv_path}' does not exist. Please ensure the file is present.")
         continue

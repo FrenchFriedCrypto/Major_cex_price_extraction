@@ -188,10 +188,10 @@ periods = ['15min']  # You can add more periods as needed
 # Select the desired periods based on your needs
 # Ensure that the periods you choose are supported by BYDFI API
 for interval in periods:
-    output_folder = f'{interval}_bydfi'
+    output_folder = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "deprecated-price-output", f'{interval}_bydfi')
     os.makedirs(output_folder, exist_ok=True)
 
-    symbols_csv_path = 'Symbols/futures/bydfi_symbols.csv'  # Ensure this CSV contains valid 'market_pair' entries
+    symbols_csv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "Symbols", "futures", "bydfi_symbols.csv")  # Ensure this CSV contains valid 'market_pair' entries
     if not os.path.exists(symbols_csv_path):
         print(f"Symbols CSV file '{symbols_csv_path}' does not exist. Please ensure the file is present.")
         continue

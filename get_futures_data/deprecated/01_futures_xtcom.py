@@ -241,11 +241,11 @@ interval_gap_mapping = {
 default_limit = 1000
 
 # Path to the CSV file containing symbols
-symbols_csv_path = 'Symbols/futures/xt_symbols.csv'
+symbols_csv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "Symbols", "futures", "xt_symbols.csv")
 
 # Loop through each interval and process symbols
 for interval in intervals:
-    output_folder = f'{interval}_xt'
+    output_folder = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "deprecated-price-output", f'{interval}_xt')
     os.makedirs(output_folder, exist_ok=True)
 
     # Read symbols from CSV

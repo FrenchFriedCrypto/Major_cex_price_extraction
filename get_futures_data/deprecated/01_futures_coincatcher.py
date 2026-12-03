@@ -243,10 +243,10 @@ days_gap_mapping = {
 
 # Loop through intervals and process symbols
 for interval in intervals:
-    output_folder = f'{interval}_coincatch'
+    output_folder = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "deprecated-price-output", f'{interval}_coincatch')
     os.makedirs(output_folder, exist_ok=True)
 
-    symbols_csv_path = 'Symbols/futures/coincatch_usdt_umcbl_symbols.csv'
+    symbols_csv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "Symbols", "futures", "coincatch_usdt_umcbl_symbols.csv")
     if not os.path.exists(symbols_csv_path):
         logging.error(f"Symbols file not found: {symbols_csv_path}")
         print(f"Symbols file not found: {symbols_csv_path}")

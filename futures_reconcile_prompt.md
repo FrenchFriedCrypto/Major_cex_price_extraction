@@ -47,7 +47,7 @@ Create:
 
 Each reconcile script must safely repair existing CSV files under:
 
-`../Strategies/data/futures/<exchange>/<interval>/<SYMBOL>.csv`
+`data/legacy-prices/futures/<exchange>/<interval>/<SYMBOL>.csv`
 
 It should:
 

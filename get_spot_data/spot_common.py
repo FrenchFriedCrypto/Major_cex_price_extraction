@@ -11,7 +11,7 @@ import requests
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SPOT_SYMBOLS_DIR = PROJECT_ROOT / "Symbols" / "spot"
-STRATEGIES_DATA_DIR = PROJECT_ROOT.parent / "Strategies" / "data"
+STRATEGIES_DATA_DIR = PROJECT_ROOT / "data" / "legacy-prices"
 SPOT_DATA_DIR = STRATEGIES_DATA_DIR / "spot"
 HEADERS = {
     "Accept": "application/json",

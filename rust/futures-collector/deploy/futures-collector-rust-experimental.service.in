@@ -5,17 +5,16 @@
 Description=Experimental Rust futures collector (isolated parity root)
 Wants=network-online.target
 After=network-online.target
-ConditionPathExists=/var/lib/futures-collector-rust-experimental/data/.rust-replay-v1
+ConditionPathExists="@REPO@/data/rust-replay/.rust-replay-v1"
 StartLimitIntervalSec=300
 StartLimitBurst=3
 
 [Service]
 Type=exec
 User=@COLLECTOR_USER@
-StateDirectory=futures-collector-rust-experimental
-StateDirectoryMode=0700
+WorkingDirectory="@REPO@/rust/futures-collector"
 UMask=0077
-ExecStart=/opt/futures-collector-rust/bin/futures-collector --config /etc/futures-collector-rust/config.toml --data-directory /var/lib/futures-collector-rust-experimental/data run-collector --experimental-live
+ExecStart="@REPO@/rust/futures-collector/target/release/futures-collector" --config "@REPO@/rust/futures-collector/config.toml" --data-directory "@REPO@/data/rust-replay" run-collector --experimental-live
 Restart=on-failure
 RestartSec=20
 KillSignal=SIGTERM
@@ -24,8 +23,8 @@ TimeoutStopSec=15min
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/var/lib/futures-collector-rust-experimental
+ProtectHome=read-only
+ReadWritePaths="@REPO@/data/rust-replay"
 StandardOutput=journal
 StandardError=journal
 

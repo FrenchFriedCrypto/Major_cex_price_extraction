@@ -20,7 +20,7 @@ from collector_config import load_config
 from collector_retirement import retirement_plan
 from collector_state import Registry
 
-sys.path.insert(0, str(REPO.parent))
+sys.path.insert(0, str(REPO))
 from download_price_history import (committed_listing, release_remote_pin,
                                     local_lock, RETIREMENT_LOCK_NAME, manifest_files)
 

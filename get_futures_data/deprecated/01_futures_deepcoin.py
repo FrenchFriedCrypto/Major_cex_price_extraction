@@ -183,7 +183,7 @@ def main():
     bars = ['1m', '5m', '15m', '30m', '1H', '4H', '12H', '1D', '1W', '1M', '1Y']
 
     # Read symbols that end with 'USDT-SWAP' from the CSV
-    symbols_csv_path = '../Symbols/futures/deepcoin_symbols.csv'
+    symbols_csv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "Symbols", "futures", "deepcoin_symbols.csv")
     if not os.path.exists(symbols_csv_path):
         print(f"Symbols CSV file '{symbols_csv_path}' not found.")
         return
@@ -200,7 +200,7 @@ def main():
     # Choose the bar size you want to process, e.g., '1H'
     interval = '4H'  # Adjust as needed
 
-    output_folder = f'{interval}_deepcoin'
+    output_folder = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "deprecated-price-output", f'{interval}_deepcoin')
     os.makedirs(output_folder, exist_ok=True)
 
     timer = Timer()

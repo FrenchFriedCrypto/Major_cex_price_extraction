@@ -260,6 +260,8 @@ fn python_config_compatible() {
     )
     .unwrap();
     assert_eq!(c.collector.intervals, [Interval::M5, Interval::H4]);
+    assert_eq!(c.collector.exchanges, Exchange::ALL);
+    assert_eq!(Config::default().collector.exchanges, Exchange::ALL);
     assert_eq!(c.scheduling.rate_budgets[&Exchange::Hyperliquid], 1140);
     let mut bad = c.clone();
     bad.scheduling.rate_budgets.insert(Exchange::Bybit, 51);

@@ -6,7 +6,7 @@ Reconcile missing klines in existing CSVs.
 
 What it does
 ------------
-- Walks your Binance futures timeframe folders inside ../Strategies/data/futures/binance/
+- Walks your Binance futures timeframe folders inside data/legacy-prices/futures/binance/
 - For every <SYMBOL>.csv:
   * parses 'Open time' (UTC)
   * detects gaps using the interval size

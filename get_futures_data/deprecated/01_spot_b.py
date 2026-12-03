@@ -143,7 +143,7 @@ prefix = "/api/v3/klines"
 host_url = host + prefix
 
 interval = '1h'
-output_folder = 'b_USDT' + interval + '_04'  #01 to compare with 02, 03 to optimise the code, 04 further optimise
+output_folder = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "deprecated-price-output", 'b_USDT' + interval + '_04')  #01 to compare with 02, 03 to optimise the code, 04 further optimise
 os.makedirs(output_folder, exist_ok=True)
 
 #

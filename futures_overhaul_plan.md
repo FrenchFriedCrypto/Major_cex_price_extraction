@@ -2,9 +2,13 @@
 
 **Status:** Python configuration, discovery, registry, transactional hot storage, Parquet publication/compaction, continuous scheduling/repair, historical migration tooling and committed/on-demand Windows downloads are implemented and tested. All **43 historical databases (592,079,131 rows)** have completed staging and per-partition exact comparisons. At the operator's request, the Rust release port's full staged-data reader parity and real-production-partition benchmarks have now passed, with no decoded value differences. Independent legacy-source verification, activation and Linux VM acceptance remain manual; production switching remains gated. See [production parity and release benchmark results](rust/futures-collector/PRODUCTION_PARITY_RESULTS.md).  
 **Implementation order:** Python remains the reference. The operator approved parallel Rust implementation before manual Python verification/VM acceptance; no production activation or cutover gate has been waived.  
-**Scope:** futures only; spot, options, and deprecated futures collectors are not being changed by this overhaul.
+**Scope:** futures collection overhaul; spot, options, and deprecated futures collector logic is unchanged. The later repository storage-layout consolidation applies to their output paths as well.
 
 This document supersedes the earlier chat proposals. It combines the original Rust migration plan, the actual storage benchmark, the local VM downloader, the 5m/4h decision, daily symbol discovery, monthly Parquet consolidation and the subsequent **Python-first** requirement into one implementation specification. Read and approve the whole plan before beginning the collector changes.
+
+### Repository-local storage layout
+
+All new collector writes, downloads, symbol files, rate-limit state, logs, experiments and benchmarks stay under this checkout. See [STORAGE_LAYOUT.md](STORAGE_LAYOUT.md). The existing full migration and its original frozen `../Strategies/data/futures` source remain at their recorded locations until the operator completes verification. See the [deployment runbook](deploy/README.md) for commands specific to the existing stage.
 
 ### Current situation and work already completed
 
@@ -14,7 +18,7 @@ This document supersedes the earlier chat proposals. It combines the original Ru
 | Current persistent storage | DuckDB per exchange/timeframe, with legacy CSV support and separate symbol metadata CSVs. |
 | Current operation | The legacy collectors remain available. The new explicit `run-collector` command runs continuous native 5m/4h collection, discovery and archive maintenance in a separate data root. A migration stage can initialize the history/catalog before live collection; partial pilots cannot activate. No new service is deployed against live APIs or the VM. |
 | Storage benchmark | Completed, read-only, against all 43 existing futures databases. Original databases were not modified. |
-| Local Windows downloader | `../download_price_history.py` now auto-detects committed archives, requests a fresh service-owned snapshot, pins it during extraction and incrementally verifies manifest hashes before atomically advancing the local manifest. Legacy DuckDB/CSV support remains. The read-only SSH dry-run was retried after these changes but port 22 still timed out; no files were transferred and the actual VM path/permissions remain unverified. |
+| Local Windows downloader | `download_price_history.py` now auto-detects committed archives, requests a fresh service-owned snapshot, pins it during extraction and incrementally verifies manifest hashes before atomically advancing the local manifest. Legacy DuckDB/CSV support remains. The read-only SSH dry-run was retried after these changes but port 22 still timed out; no files were transferred and the actual VM path/permissions remain unverified. |
 | Python overhaul | In progress: configuration, registry, storage, scheduler/audits, staged conversion, independent value/coverage verification, activation gate, and snapshot-aware synchronization. The existing scheduled collector and source historical data remain in place. |
 | Rust port | Implemented and compiled the independent Rust collector at `rust/futures-collector/`. Full 592,079,131-row staged Python/Rust reader parity and production-partition release benchmarks passed on Windows. Rust writers remain restricted to explicitly initialized replay roots; production writes and systemd switch remain blocked on acceptance. |
 
@@ -24,8 +28,8 @@ This is the **full historical staging and Linux deployment preparation increment
 
 | Phase A item | Progress |
 | --- | --- |
-| 1. Configuration | Initial validated TOML configuration and separate CLI implemented. Defaults: Bybit/MEXC/Bitget and native 5m/4h. Existing launchers retain their original behavior until cutover. |
-| 2. Shared exchange layer | Discovery and candle adapters reused by the new service; persistent per-worker HTTP sessions, bounded exchange-specific pools, configurable conservative caps and request windows, shared cooldowns and Retry-After handling. MEXC's separate contract-detail endpoint limit retained. Hyperliquid native perp metadata, weighted requests and its documented recent-history floor are implemented as an explicit opt-in. Live reachability/throughput are not yet validated. |
+| 1. Configuration | Initial validated TOML configuration and separate CLI implemented. Defaults: Bybit/MEXC/Bitget/Hyperliquid and native 5m/4h (Hyperliquid enabled at the owner's request). Existing launchers retain their original behavior until cutover. |
+| 2. Shared exchange layer | Discovery and candle adapters reused by the new service; persistent per-worker HTTP sessions, bounded exchange-specific pools, configurable conservative caps and request windows, shared cooldowns and Retry-After handling. MEXC's separate contract-detail endpoint limit retained. Hyperliquid native perp metadata, weighted requests and its documented recent-history floor are implemented and now enabled by default at the owner's request. Linux live reachability/throughput remain acceptance gates. |
 | 3. Registry | SQLite WAL registry and daily discovery scheduler implemented, including independent exchange refreshes, persisted retries, suspicious-change verification, missing-market confirmation and instrument lifecycles. CSV compatibility paths remain legacy-only. |
 | 4. Storage | SQLite hot candle and verified coverage tables; immutable Zstd Parquet daily fragments, consolidated monthly segments, correction replacement, transactional active catalog, atomic snapshot manifests, crash recovery and verified hot-tail eviction implemented. The archive worker uses a pinned read transaction; the scheduler alone commits catalog changes. Superseded and abandoned generations are retained conservatively until downloader/reader retirement coordination is implemented. |
 | 5. Continuous jobs | Implemented offline: coalesced 5m/4h live targets, staggered 4h scheduling with overdue fairness, prioritized incremental repairs/backfill, periodic recent revision checks, restart-safe coverage/gap retry state, single in-flight series jobs, one owner for all writes, graceful cancellation, month-end catch-up grace, health/status and rotating weekly archive/coverage audits. |
@@ -86,7 +90,7 @@ The registry is stored at `metadata/state.sqlite` beneath the configured root. T
 
 #### Continuous scheduling and repair protocol
 
-- The `[scheduling]` configuration controls per-exchange workers, request-rate/weight budgets, batch caps, poll interval, live window, history fallback date, retry backoff, 4h staggering, repair/backfill/revision toggles, month-end grace and audit cadence. Defaults are Bybit 4 workers/50 requests per second, MEXC 3/8, Bitget 4/18. Hyperliquid is **not enabled by default**; add `"hyperliquid"` to the exchange list only for an isolated validation rollout. Its initial pool is 2 workers/1,140 weighted units per minute. Native 5m/4h are the tested default intervals; any additional native interval needs its own live grid/reachability validation.
+- The `[scheduling]` configuration controls per-exchange workers, request-rate/weight budgets, batch caps, poll interval, live window, history fallback date, retry backoff, 4h staggering, repair/backfill/revision toggles, month-end grace and audit cadence. Defaults are Bybit 4 workers/50 requests per second, MEXC 3/8, Bitget 4/18. Hyperliquid is **enabled by default** at the owner's request. Its pool remains 2 workers/1,140 weighted units per minute. Native 5m/4h are the tested default intervals; any additional native interval needs its own live grid/reachability validation.
 - Each exchange has its own bounded worker pool, with one in-flight request per series and no unbounded queue of request futures. A slot is reserved for live work when idle (except a single-worker explicit configuration); lower-priority work yields at request boundaries. Discovery is submitted when due using the same exchange pool and limiter. 5m is highest candle priority; 4h is deterministically staggered for up to 900 seconds. Seriously overdue 4h jobs receive a small bounded share after a burst of 5m jobs to avoid starvation.
 - SQLite schema version 3 added `candle_series`, `candle_gaps` and `collector_runtime`; version 4 adds migration state and legacy identity/observation mappings without replacing existing data or archive state. The coverage intervals are authoritative; gap rows are compact missing ranges with retry metadata, not per-candle jobs. New native boundaries and registry changes update targets; after downtime, the most recent settled live window is coalesced, and prior uncovered gaps remain represented. Actual listing timestamps override the fallback history date. Unknown reused-symbol lifecycles start at a safe observed boundary rather than mixing generations.
 - Live windows normally include the latest two settled candles; a partial response retries the latest candle alone and retains older gaps. Interior repairs precede recent revisions and head backfill. Backfill works backward from observed coverage using native bounded requests. Incomplete, malformed, failed and valid empty responses remain distinct, never advance verified coverage, and get persisted bounded backoff; partial ranges retry in smaller windows. A valid empty unknown-listing head defers older probes but is not treated as permanent proof of no history. Only documented retention is classified unreachable; Hyperliquid's rolling recent-candle floor moves forward without deleting existing older coverage. Inactive/delisted gaps remain explicit and are not requested under an unsafe old symbol lifecycle. Relists reactivate their matching series.
@@ -104,14 +108,14 @@ The registry is stored at `metadata/state.sqlite` beneath the configured root. T
 
 #### Historical migration and verification commands
 
-The migration entry point is separate from the collecting service. Run from the repository root. The following commands are for the **full inventory**; they require considerable time and separately staged disk space. The first two write only to the chosen new stage. The last command explicitly makes the verified stage authoritative; it does not start the collector or overwrite legacy databases.
+The migration entry point is separate from the collecting service. Run from the repository root. The following commands are for a **new full inventory** using repository-local legacy data; they require considerable time and separately staged disk space. For the already-staged `data/migration-full-20261202`, use the recorded source path and runtime TOML in [deploy/README.md](deploy/README.md), not these new-stage commands. The last command explicitly makes the verified stage authoritative; it does not start the collector or overwrite legacy databases.
 
 ```powershell
-python get_futures_data/collector_migration.py --source ../Strategies/data/futures --symbols Symbols/futures plan
-python get_futures_data/collector_migration.py --source ../Strategies/data/futures --symbols Symbols/futures --stage-directory ./data/migration-full stage
-python get_futures_data/collector_migration.py --source ../Strategies/data/futures --symbols Symbols/futures --stage-directory ./data/migration-full verify
+python get_futures_data/collector_migration.py --source data/legacy-prices/futures --symbols Symbols/futures plan
+python get_futures_data/collector_migration.py --source data/legacy-prices/futures --symbols Symbols/futures --stage-directory ./data/migration-full stage
+python get_futures_data/collector_migration.py --source data/legacy-prices/futures --symbols Symbols/futures --stage-directory ./data/migration-full verify
 # Only after the complete inventory verifies and the controlled cutover is accepted:
-python get_futures_data/collector_migration.py --source ../Strategies/data/futures --symbols Symbols/futures --stage-directory ./data/migration-full activate
+python get_futures_data/collector_migration.py --source data/legacy-prices/futures --symbols Symbols/futures --stage-directory ./data/migration-full activate
 ```
 
 Important invariants:
@@ -149,14 +153,14 @@ During full conversion the source month filter was optimized to cast UTC month b
 
 #### Committed Windows downloader
 
-Run from `AData`. The existing OpenSSH configuration in `connect_vm.py` is reused with strict host-key checking; credentials are not duplicated. The default local destination remains `Strategies/data_vm`; writes into `Strategies/data` are refused.
+Run from `Major_cex_price_extraction`. The existing OpenSSH configuration in ignored `connect_vm.py` is reused with strict host-key checking; credentials are not duplicated. The default local destination is `data/data_vm`; writes into live collector, migration, original legacy and backup roots are refused.
 
 ```powershell
 python download_price_history.py --dry-run
-python download_price_history.py --remote-dir /var/lib/futures-collector/data
-python download_price_history.py --remote-dir /var/lib/futures-collector/data --published-only
+python download_price_history.py --remote-dir ~/AData/Major_cex_price_extraction/data/collector
+python download_price_history.py --remote-dir ~/AData/Major_cex_price_extraction/data/collector --published-only
 # Retrieve the immutable baseline/older snapshot into a separate mirror:
-python download_price_history.py --remote-dir /var/lib/futures-collector/data --snapshot-id <snapshot-id> --local-dir ./Strategies/data_vm_baseline
+python download_price_history.py --remote-dir ~/AData/Major_cex_price_extraction/data/collector --snapshot-id <snapshot-id> --local-dir ./data/data_vm_baseline
 ```
 
 The helper prefers a unique committed archive over legacy trees on auto-discovery. An unactivated stage is never recursively mirrored. By default it submits a collector request and waits up to `--snapshot-timeout` (120 seconds). If unavailable, it reports the latest published snapshot's age and returns exit code 2 after a successful stale mirror; `--published-only` intentionally skips the request. Dry-run writes neither local files nor remote requests/pins. Failed/incomplete transfers return nonzero and retain the previous local committed manifest. Local paths already managed under an immutable name may be repaired only against that same expected SHA-256; unrelated conflicts are never overwritten. Downloaded and unchanged files are verified against the selected manifest's hashes before the local pointer advances.
@@ -168,7 +172,7 @@ The local mirror retains old immutable snapshots and their files. Research code 
 ```python
 from download_price_history import active_price_paths
 import duckdb
-paths = active_price_paths("Strategies/data_vm", exchange="bybit", interval="5m")
+paths = active_price_paths("data/data_vm", exchange="bybit", interval="5m")
 data = duckdb.read_parquet([str(p) for p in paths], hive_partitioning=False)
 ```
 
@@ -176,7 +180,7 @@ The helper `preservation_paths` identifies separately preserved exceptional lega
 
 #### Offline verification and measurement
 
-Combined regression command from `AData`: `python -m pytest -q Major_cex_price_extraction/tests test_download_price_history.py --ignore=Major_cex_price_extraction/tests/test_0xarchive_trade_import.py`. Result: **177 tests and 48 subtests passed**. The excluded test references the pre-existing missing module `get_futures_data.import_0xarchive_trades`; do not treat it as a collector regression. Migration fixtures exercise mixed CSV/DuckDB records, value preservation including duplicates, nonfinite values and microsecond precision, WAL recovery, resumability, partial activation refusal, source change detection, legacy provider ID and lifecycle adoption, and correction merging. The downloader tests exercise legacy snapshots, committed initial/incremental transfers, compaction during transfer, stale response, unmanaged path conflicts, interrupted and bad-hash transfers, and the actual collector maintenance request protocol through a local helper subprocess. Archive and scheduling tests retain the previous failure-injection, restart, audit, prioritization, rate-limit and integrated service coverage.
+Combined regression command from the repository: `python -m pytest -q tests --ignore=tests/test_0xarchive_trade_import.py`. Result: **177 tests and 48 subtests passed**. The excluded test references the pre-existing missing module `get_futures_data.import_0xarchive_trades`; do not treat it as a collector regression. Migration fixtures exercise mixed CSV/DuckDB records, value preservation including duplicates, nonfinite values and microsecond precision, WAL recovery, resumability, partial activation refusal, source change detection, legacy provider ID and lifecycle adoption, and correction merging. The downloader tests exercise legacy snapshots, committed initial/incremental transfers, compaction during transfer, stale response, unmanaged path conflicts, interrupted and bad-hash transfers, and the actual collector maintenance request protocol through a local helper subprocess. Archive and scheduling tests retain the previous failure-injection, restart, audit, prioritization, rate-limit and integrated service coverage.
 
 Synthetic scheduling measurement (temporary SQLite root, no network): 3,000 instruments across the default exchanges, **6,000 series and 6,000 compact initial gap ranges**, initial planning 0.178 s and next native 5m boundary update 0.149 s. A separate simulated 90-job Bybit cycle, with 40 ms mock response delay and isolated rolling 50-request/sec limiter, took 5.788 s with one worker and 1.697 s with four. This measures local scheduling/commit overhead and concurrent wait handling, not live request rates or deployment candle lag; a short burst's average is not a rolling-window quota.
 
@@ -209,7 +213,7 @@ Illustrative shared configuration (final field names may evolve during Python im
 
 ```toml
 [collector]
-exchanges = ["bybit", "mexc", "bitget"]
+exchanges = ["bybit", "mexc", "bitget", "hyperliquid"]
 intervals = ["5m", "4h"]
 settlement_delay_seconds = 30
 
@@ -219,7 +223,7 @@ refresh_time = "08:00"
 refresh_on_startup_if_stale = true
 
 [storage]
-data_directory = "/var/lib/futures-collector/data"
+data_directory = "../data/collector"
 compression = "zstd"
 compression_level = 3
 daily_publication_time = "03:00"
@@ -253,7 +257,7 @@ The two default timeframes alone contained:
 | 4h | 9,121,226 | 0.99 GiB | 0.18 GiB |
 | Total | 360,385,326 | 22.13 GiB | 5.64 GiB |
 
-The selected intervals save 16.49 GiB (74.50%) on the existing dataset. The three currently enabled exchanges had 2,998 symbols in the local symbol lists; including Hyperliquid's 177 gives 3,175. Assuming every instrument provides 288 five-minute and six four-hour candles daily, four-exchange collection would produce approximately 341 million candles and 5.3 GiB of compressed historical data annually (about 5.0 GiB for the three current collectors). These are planning estimates assuming stable market counts and compression, and exclude hot data, metadata, backups and staging headroom. Monthly compaction is appropriate because it balances file count, efficient scans, incremental transfers and the size of historical repairs. It is a starting cadence, not a Parquet format requirement; adjust it based on actual file sizes and measurements.
+The selected intervals save 16.49 GiB (74.50%) on the existing dataset. The three originally enabled exchanges had 2,998 symbols in the local symbol lists; including Hyperliquid's 177 gives 3,175. Assuming every instrument provides 288 five-minute and six four-hour candles daily, four-exchange collection would produce approximately 341 million candles and 5.3 GiB of compressed historical data annually (about 5.0 GiB for the three original collectors). These are planning estimates assuming stable market counts and compression, and exclude hot data, metadata, backups and staging headroom. Monthly compaction is appropriate because it balances file count, efficient scans, incremental transfers and the size of historical repairs. It is a starting cadence, not a Parquet format requirement; adjust it based on actual file sizes and measurements.
 
 **Monthly consolidation is not monthly persistence.** Waiting for month end to persist, export or download all price history would create unnecessary risk and stale research data. The collector must commit candles as they are validated, publish interim Parquet files regularly, and compact the previous month only after the month closes.
 
@@ -290,7 +294,7 @@ Suggested ownership of changes:
 - `futures_reconcile/`: incremental gap tracking, repair scheduling and validation, sharing the same API clients and storage interface.
 - New Python modules: operator configuration, continuous scheduler, SQLite state/catalog, Parquet publication/compaction, historical migration and snapshot export.
 - Linux deployment: a service definition, environment/configuration documentation, health/status commands and log access. Retain the current launchers until cutover is verified.
-- Local `AData/download_price_history.py` (outside this repository): extend the existing downloader for committed Parquet snapshots, including the newest closed candles on demand.
+- Local `download_price_history.py` (repository root): extend the existing downloader for committed Parquet snapshots, including the newest closed candles on demand.
 
 Do not rewrite the existing Python code into Rust while these changes are unfinished. Maintain one shared behavior specification and regression test suite before beginning the language port.
 
@@ -347,7 +351,7 @@ Preserve and consolidate the existing per-exchange constraints (current configur
 
 ### 6.1 Directory layout and schema
 
-Use a configurable root on the VM, independent of the repository checkout (for example `/var/lib/futures-collector/data`). Keep staging and transient files out of the published dataset. Suggested layout:
+Use a configurable root on the VM, defaulting to `data/collector` inside the repository checkout. Keep staging and transient files out of the published dataset. Suggested layout:
 
 ```text
 data/
@@ -397,14 +401,14 @@ For a late historical correction, rebuild only the affected month/segment from i
 
 ### 6.4 Latest-price downloads and committed snapshots
 
-The existing local downloader has already been implemented in Python for the current storage layout. It uses the username/host/authentication from `connect_vm.py` (without duplicating connection credentials), discovers the VM's data directory, and incrementally mirrors available DuckDB, Parquet and legacy CSV price histories. DuckDB files are snapshotted consistently, including recovery of any WAL into the temporary copy; an actively locked source database is deferred instead of being copied unsafely. Immutable-file transfers use SHA-256 verification and atomic local replacement. Its default destination is `AData/Strategies/data_vm`, preserving the original `AData/Strategies/data`.
+The existing local downloader has already been implemented in Python for the current storage layout. It uses the username/host/authentication from `connect_vm.py` (without duplicating connection credentials), discovers the VM's data directory, and incrementally mirrors available DuckDB, Parquet and legacy CSV price histories. DuckDB files are snapshotted consistently, including recovery of any WAL into the temporary copy; an actively locked source database is deferred instead of being copied unsafely. Immutable-file transfers use SHA-256 verification and atomic local replacement. Its default destination is `Major_cex_price_extraction/data/data_vm`, preserving original legacy sources and live collector state.
 
 Current PC commands, run from `AData`:
 
 ```powershell
 python download_price_history.py --dry-run
 python download_price_history.py
-python download_price_history.py --remote-dir "~/Strategies/data"
+python download_price_history.py --remote-dir "~/AData/Major_cex_price_extraction/data/legacy-prices"
 python download_price_history.py --force
 ```
 
@@ -414,7 +418,7 @@ The Windows downloader must not have to wait for the monthly archive. Update the
 
 The service, not a second independent writer process, owns publication and the SQLite catalog. If a snapshot request is unavailable, report the age of the newest already-published snapshot rather than claiming that it contains the latest hot candles. A manifest lists the authoritative file set for that generation, with exchange/timeframe, coverage, file sizes/hashes and creation timestamp. Pin the snapshot while transferring so compaction cannot retire its files midway.
 
-Retain the downloader's incremental transfers, checksum verification, atomic local replacement, dry-run and protection of existing `Strategies/data`. The local mirror must use its committed manifest as the active dataset (or move obsolete managed generations out of the active tree), so monthly compaction does not create duplicate candles when querying a directory. Preserve locally retained historical backups; do not blindly mirror deletion. A download should report incomplete or stale partitions and preserve the previous consistent snapshot if the new one cannot be completed.
+Retain the downloader's incremental transfers, checksum verification, atomic local replacement, dry-run and protection of original source, collector, backup and migration roots. The local mirror must use its committed manifest as the active dataset (or move obsolete managed generations out of the active tree), so monthly compaction does not create duplicate candles when querying a directory. Preserve locally retained historical backups; do not blindly mirror deletion. A download should report incomplete or stale partitions and preserve the previous consistent snapshot if the new one cannot be completed.
 
 ## 7. Reconciliation, data integrity and operational recovery
 
@@ -456,7 +460,7 @@ Size based on measured high-water usage and free-disk thresholds, including temp
 
 Port the proven Python behavior and fixtures, rather than redesigning storage or scheduling again during the language migration. Use the same configuration semantics, standardized candle schema, directory layout, SQLite catalog protocol, committed manifest format and reconciliation rules so the Python and Rust collectors/downloader remain compatible.
 
-**Rust implementation checkpoint:** [`rust/futures-collector/README.md`](rust/futures-collector/README.md). The separate Cargo project includes configuration, shared native candle/calendar validation, all four adapters, pooled Reqwest HTTP, persistent weighted rate limits, schema-v4 SQLite lifecycle/coverage/revisions, durable job planning and retries, a bounded Tokio runtime, a pinned archive-preparation worker, immutable Zstd Arrow/Parquet generations, disk-backed key/revision merge/sort and streaming exact readback, safe nonoverlapping fragment append, parity-format catalog/manifest publication, daily/month-end guard, on-demand downloader snapshot responses, disk-backed exact hot eviction, audit blocking, health reporting and recovery. Default config still enables Bybit/MEXC/Bitget native 5m/4h and Hyperliquid remains optional. Rust writes require a new explicit replay marker and reject Python migration roots. An isolated experimental live entry point and example service definition exist, but no real live API or VM run has occurred.
+**Rust implementation checkpoint:** [`rust/futures-collector/README.md`](rust/futures-collector/README.md). The separate Cargo project includes configuration, shared native candle/calendar validation, all four adapters, pooled Reqwest HTTP, persistent weighted rate limits, schema-v4 SQLite lifecycle/coverage/revisions, durable job planning and retries, a bounded Tokio runtime, a pinned archive-preparation worker, immutable Zstd Arrow/Parquet generations, disk-backed key/revision merge/sort and streaming exact readback, safe nonoverlapping fragment append, parity-format catalog/manifest publication, daily/month-end guard, on-demand downloader snapshot responses, disk-backed exact hot eviction, audit blocking, health reporting and recovery. Default config now enables Bybit/MEXC/Bitget/Hyperliquid native 5m/4h. Rust writes require a new explicit replay marker and reject Python migration roots. An isolated experimental live entry point and example service definition exist, but no real live API or VM run has occurred.
 
 **Evidence:** the workspace-local Rust 1.100.1/LLVM-MinGW build and all 13 normal Rust tests passed; the separately executed large disk-backed benchmark also passed. The synthetic four-provider fixture produced 4 identical planner decisions, 11 identical provider outcomes, exact transactional registry/hot/coverage/gap state, and 12 exact published rows across 8 partitions. Python and Rust independently verified each other's committed files; the existing Windows downloader accepted the Rust manifest. A separate two-row synthetic Python migration with one preserved-only record verified cross-language legacy metadata/preservation compatibility and that Rust refuses to write an activated Python migration root. The large test published and corrected **1,049,600 synthetic rows** in one month and verified exact eviction under a 128 MiB configuration; 202.42 seconds total in debug (initial publication 30.83s, correction 65.80s, eviction 88.86s). Rust read-only status of the real stage confirmed schema v4, `migration_status=staging`, no published snapshot. No full historical verification, activation, data changes or live deployment was performed.
 
@@ -521,8 +525,8 @@ The data and downloader remain language-independent; Python/Polars/DuckDB can co
 
 ## 10. References and measurements
 
-- Benchmark script and per-database results in the adjacent workspace: `../storage_benchmark_20261202/benchmark_parquet.py` and `../storage_benchmark_20261202/results.json` (the actual historical datasets remain outside Git).
-- Existing Windows downloader: `../download_price_history.py`, based on `../connect_vm.py`; offline tests: `../test_download_price_history.py` (no connection credentials should be copied into the repository or documentation).
+- Benchmark script and per-database results in the repository: `benchmarks/benchmark_parquet.py` and `data/storage-benchmark-20261202/results.json` (the actual historical datasets remain outside Git).
+- Existing Windows downloader: `download_price_history.py`, based on `connect_vm.py`; offline tests: `tests/test_download_price_history.py` (no connection credentials should be copied into the repository or documentation).
 - [Apache Parquet format](https://parquet.apache.org/docs/file-format/), [DuckDB Parquet tips](https://duckdb.org/docs/current/data/parquet/tips), [SQLite WAL](https://sqlite.org/wal.html).
 - Official market discovery documentation: [Bybit](https://bybit-exchange.github.io/docs/v5/market/instrument), [MEXC](https://mexcdevelop.github.io/apidocs/contract_v1_en/#get-the-contract-information), [Bitget](https://www.bitget.com/docs/catalog/classic-contract-market/classic-contract-market), [Hyperliquid](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals).
 - Existing futures tests are the starting suite for behavior parity (`tests/test_strict_futures_integrity.py`, `tests/test_futures_reconcile.py`, `tests/test_integrated_futures_symbols.py`, and the exchange-specific rate-limit/window tests).

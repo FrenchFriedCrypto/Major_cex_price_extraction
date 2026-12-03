@@ -205,15 +205,15 @@ days_gap_mapping = {
 }
 
 for interval in intervals:
-    output_folder = f'{interval}_toobit'
+    output_folder = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "deprecated-price-output", f'{interval}_toobit')
     if interval == '1m':
-        output_folder = 'b_USDT' + interval + 'minute_04'
+        output_folder = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "deprecated-price-output", 'b_USDT' + interval + 'minute_04')
 
     os.makedirs(output_folder, exist_ok=True)
 
     # Set the days_gap according to the interval
     days_gap = days_gap_mapping.get(interval)  # Default to 1000 if interval is not in the dictionary
-    symbols_csv_path = 'Symbols/futures/toobit_symbols.csv'
+    symbols_csv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "Symbols", "futures", "toobit_symbols.csv")
 
     with open(symbols_csv_path, 'r') as symbols_csv:
         symbols_reader = csv.reader(symbols_csv)

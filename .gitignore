@@ -2,6 +2,14 @@
 .env
 .env.*
 !.env.example
+# The configured VM launcher contains private SSH connection details.
+/connect_vm.py
+/connect_vm.local.py
+*.pem
+*.key
+*.ppk
+id_rsa
+id_ed25519
 
 # Python environments, caches, and test artifacts
 __pycache__/
@@ -20,6 +28,7 @@ htmlcov/
 .agents/
 .bybit_rate_limit_state
 .futures_rate_limits/
+/logs/
 *.log
 symbol_first_candle_cache.json
 symbol_first_candle_cache.json.tmp
@@ -29,6 +38,30 @@ symbol_first_candle_cache.json.tmp
 
 # Retrieved market/API data
 /data/
+/rust/futures-collector/data/
+/rust/futures-collector/target/
+# Defense in depth for database/archive files accidentally created outside data/.
+*.duckdb
+*.duckdb.wal
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.parquet
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.duckdb.tmp/
+*.writer.lock
+*.jsonl
+.price-history-sync.json
+.price-history-sync.lock
+.price-history-snapshot-cache.json
+.rust-replay-v1
 /massiv_api/data/*
 !/massiv_api/data/.gitkeep
 /options/*.db

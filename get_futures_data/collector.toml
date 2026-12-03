@@ -1,5 +1,5 @@
 [collector]
-exchanges = ["bybit", "mexc", "bitget"]
+exchanges = ["bybit", "mexc", "bitget", "hyperliquid"]
 intervals = ["5m", "4h"]
 settlement_delay_seconds = 30
 
@@ -11,7 +11,8 @@ max_universe_change_percent = 20
 max_workers = 3
 
 [storage]
-data_directory = "/var/lib/futures-collector/data"
+# Relative to this TOML (not the caller's working directory).
+data_directory = "../data/collector"
 daily_publication_time = "03:00"
 monthly_consolidation_time = "09:00"
 compression_level = 3

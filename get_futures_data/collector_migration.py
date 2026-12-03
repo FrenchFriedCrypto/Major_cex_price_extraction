@@ -39,7 +39,7 @@ from futures_common import (
 RAW_COLUMNS = tuple(field.name for field in LEGACY_RAW_SCHEMA)
 RAW_SQL = ", ".join(f'"{name}"' for name in RAW_COLUMNS)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_SOURCE = PROJECT_ROOT.parent / "Strategies" / "data" / "futures"
+DEFAULT_SOURCE = PROJECT_ROOT / "data" / "legacy-prices" / "futures"
 DEFAULT_SYMBOLS = PROJECT_ROOT / "Symbols" / "futures"
 DEFAULT_CONFIG = Path(__file__).with_name("collector.toml")
 MARKER = "metadata/migration_inventory.json"

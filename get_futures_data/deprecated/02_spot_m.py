@@ -106,7 +106,7 @@ hosts = "https://api.mexc.com"
 # mexc_secret = "YOUR_MEXC_API_SECRET"
 
 interval = '60m'
-output_folder = 'm_USDT' + interval + '_04' #01 to compare with 02, 03 to optimise the code, 04 further optimise
+output_folder = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "deprecated-price-output", 'm_USDT' + interval + '_04') #01 to compare with 02, 03 to optimise the code, 04 further optimise
 os.makedirs(output_folder, exist_ok=True)
 
 data = mexc_spot_v3.mexc_market(mexc_hosts=hosts)

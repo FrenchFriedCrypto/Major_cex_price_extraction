@@ -42,7 +42,7 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "new"
             config = load_config(CONFIG, data_directory=root)
-            self.assertEqual(config.exchanges, ("bybit", "mexc", "bitget"))
+            self.assertEqual(config.exchanges, ("bybit", "mexc", "bitget", "hyperliquid"))
             self.assertEqual(config.intervals, ("5m", "4h"))
             self.assertEqual(config.settlement_delay_seconds, 30)
             self.assertFalse(root.exists())
@@ -186,8 +186,9 @@ class RegistryTests(unittest.TestCase):
         scheduler = DiscoveryScheduler(self.config, self.registry, discover_fn=discover,
                                        clock=lambda: BASE + 1000)
         results = scheduler.run(once=True)
-        self.assertEqual(results, {"mexc": False, "bitget": True})
+        self.assertEqual(results, {"mexc": False, "bitget": True, "hyperliquid": True})
         self.assertEqual(self.registry.discovery_state("bitget")["version"], 1)
+        self.assertEqual(self.registry.discovery_state("hyperliquid")["version"], 1)
         self.assertEqual(self.registry.discovery_state("mexc")["version"], 0)
         self.assertFalse(self.registry.is_refresh_due("mexc", BASE + 1001, self.config))
 

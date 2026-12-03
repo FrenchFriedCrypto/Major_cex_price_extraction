@@ -169,9 +169,9 @@ intervals = ['4h']
 
 for interval in intervals:
 
-    output_folder = f'{interval}_whitebit'
+    output_folder = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "deprecated-price-output", f'{interval}_whitebit')
     os.makedirs(output_folder, exist_ok=True)
-    symbols_csv_path = 'Symbols/futures/whitebit_symbols.csv'
+    symbols_csv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "Symbols", "futures", "whitebit_symbols.csv")
 
     with open(symbols_csv_path, 'r') as symbols_csv:
         symbols_reader = csv.reader(symbols_csv)

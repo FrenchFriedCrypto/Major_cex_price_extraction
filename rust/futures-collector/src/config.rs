@@ -28,7 +28,12 @@ pub struct Collector {
 impl Default for Collector {
     fn default() -> Self {
         Self {
-            exchanges: vec![Exchange::Bybit, Exchange::Mexc, Exchange::Bitget],
+            exchanges: vec![
+                Exchange::Bybit,
+                Exchange::Mexc,
+                Exchange::Bitget,
+                Exchange::Hyperliquid,
+            ],
             intervals: vec![Interval::M5, Interval::H4],
             settlement_delay_seconds: 30,
         }
