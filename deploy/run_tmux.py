@@ -46,10 +46,15 @@ def start():
         return
     check_other_launchers()
     python = REPO / ".venv/bin/python"
+    if not python.is_file():
+        if not sys.executable:
+            raise RuntimeError("No repository virtual environment or invoking Python interpreter found.")
+        python = Path(sys.executable)
+        print(f"Repository virtual environment not found; using {python}.", flush=True)
     app = REPO / "get_futures_data"
     config = app / "collector.toml"
     if not python.is_file() or not os.access(python, os.X_OK):
-        raise RuntimeError(f"Missing Linux virtual environment: {python}")
+        raise RuntimeError(f"Python interpreter is not executable: {python}")
 
     # Match the systemd service's production deployment guard and rate state.
     env = {"PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1",

@@ -153,7 +153,11 @@ python3 deploy/run_tmux.py stop   # requests graceful shutdown; wait for exit
 ```
 
 The single `futures-collector` session runs `futures_collector.py run-collector`
-using the checkout's `.venv`, config and persistent rate-limit state. It already
+using the checkout's config and persistent rate-limit state. It prefers the
+checkout's `.venv/bin/python`; if absent, it uses the interpreter running the
+launcher. That interpreter must have Python 3.11+ and the dependencies in
+`get_futures_data/requirements-collector.txt` installed, and must pass the
+same preflight before launch. The collector already
 handles all configured exchanges, candle intervals, discovery, repairs and
 archive maintenance; no per-exchange or separate maintenance process is needed.
 The runner refuses to launch while the systemd service or default legacy tmux

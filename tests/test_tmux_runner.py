@@ -17,11 +17,14 @@ class TmuxRunnerTests(unittest.TestCase):
     def setUp(self):
         self.repo = runner.REPO / "collector checkout"
         self.python = self.repo / ".venv/bin/python"
+        self.invoking_python = self.repo / "other environment/bin/python3"
         self.addCleanup(patch.stopall)
         patch.object(runner, "REPO", self.repo).start()
-        self.is_file = patch.object(Path, "is_file", return_value=True).start()
+        patch.object(runner.sys, "executable", str(self.invoking_python)).start()
+        self.is_file = patch.object(Path, "is_file", autospec=True,
+                                    side_effect=lambda path: path in {self.python, self.invoking_python}).start()
         patch.object(runner.os, "geteuid", return_value=1000, create=True).start()
-        patch.object(runner.os, "access", return_value=True).start()
+        self.access = patch.object(runner.os, "access", return_value=True).start()
         patch.object(runner.shutil, "which", return_value="available").start()
         self.run = patch.object(runner.subprocess, "run", side_effect=self.command).start()
         self.calls = []
@@ -77,8 +80,20 @@ class TmuxRunnerTests(unittest.TestCase):
         self.exit_on_start = True
         self.assertEqual(runner.main(["start"]), 1)
 
-    def test_missing_virtual_environment(self):
-        self.is_file.return_value = False
+    def test_missing_virtual_environment_uses_invoking_python(self):
+        self.is_file.side_effect = lambda path: path == self.invoking_python
+        self.assertEqual(runner.main(["start"]), 0)
+        preflight, launch = [args for args, _ in self.calls if args[-1] in {"preflight", "run-collector"}]
+        self.assertEqual(preflight[0], str(self.invoking_python))
+        self.assertEqual(launch[-7], str(self.invoking_python))
+
+    def test_missing_both_interpreters_prevents_start(self):
+        self.is_file.side_effect = lambda path: False
+        self.assertEqual(runner.main(["start"]), 1)
+        self.assertFalse(any(args[-1] == "preflight" for args, _ in self.calls))
+
+    def test_non_executable_repository_python_prevents_start(self):
+        self.access.return_value = False
         self.assertEqual(runner.main(["start"]), 1)
         self.assertFalse(any(args[-1] == "preflight" for args, _ in self.calls))
 
