@@ -45,16 +45,14 @@ def start():
         print(f"Session {SESSION} already exists; not starting another collector.")
         return
     check_other_launchers()
-    python = REPO / ".venv/bin/python"
-    if not python.is_file():
-        if not sys.executable:
-            raise RuntimeError("No repository virtual environment or invoking Python interpreter found.")
-        python = Path(sys.executable)
-        print(f"Repository virtual environment not found; using {python}.", flush=True)
+    if not sys.executable:
+        raise RuntimeError("No invoking Python interpreter found.")
+    python = Path(sys.executable)
     app = REPO / "get_futures_data"
     config = app / "collector.toml"
     if not python.is_file() or not os.access(python, os.X_OK):
         raise RuntimeError(f"Python interpreter is not executable: {python}")
+    print(f"Using Python interpreter: {python}", flush=True)
 
     # Match the systemd service's production deployment guard and rate state.
     env = {"PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1",

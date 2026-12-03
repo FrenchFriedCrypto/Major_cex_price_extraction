@@ -17,7 +17,7 @@ class TmuxRunnerTests(unittest.TestCase):
     def setUp(self):
         self.repo = runner.REPO / "collector checkout"
         self.python = self.repo / ".venv/bin/python"
-        self.invoking_python = self.repo / "other environment/bin/python3"
+        self.invoking_python = self.repo / "system python/bin/python3"
         self.addCleanup(patch.stopall)
         patch.object(runner, "REPO", self.repo).start()
         patch.object(runner.sys, "executable", str(self.invoking_python)).start()
@@ -53,11 +53,11 @@ class TmuxRunnerTests(unittest.TestCase):
     def test_start_preflights_and_launches_one_unified_collector(self):
         self.assertEqual(runner.main([]), 0)
         preflight, launch = [call for call in self.calls if call[0][-1] in {"preflight", "run-collector"}]
-        self.assertEqual(preflight[0][0], str(self.python))
+        self.assertEqual(preflight[0][0], str(self.invoking_python))
         self.assertEqual(preflight[1]["cwd"], self.repo)
         self.assertIn(str(self.repo / "get_futures_data/collector.toml"), launch[0])
         self.assertIn(f"FUTURES_RATE_LIMIT_STATE_DIR={self.repo / '.futures_rate_limits'}", launch[0])
-        self.assertEqual(launch[0][-7:], [str(self.python), "-u", "-B",
+        self.assertEqual(launch[0][-7:], [str(self.invoking_python), "-u", "-B",
                          str(self.repo / "get_futures_data/futures_collector.py"),
                          "--config", str(self.repo / "get_futures_data/collector.toml"), "run-collector"])
         self.assertEqual(runner.main(["start"]), 0)
@@ -87,14 +87,19 @@ class TmuxRunnerTests(unittest.TestCase):
         self.assertEqual(preflight[0], str(self.invoking_python))
         self.assertEqual(launch[-7], str(self.invoking_python))
 
-    def test_missing_both_interpreters_prevents_start(self):
-        self.is_file.side_effect = lambda path: False
+    def test_missing_invoking_interpreter_does_not_fall_back_to_venv(self):
+        self.is_file.side_effect = lambda path: path == self.python
         self.assertEqual(runner.main(["start"]), 1)
         self.assertFalse(any(args[-1] == "preflight" for args, _ in self.calls))
 
-    def test_non_executable_repository_python_prevents_start(self):
+    def test_non_executable_invoking_python_prevents_start(self):
         self.access.return_value = False
         self.assertEqual(runner.main(["start"]), 1)
+        self.assertFalse(any(args[-1] == "preflight" for args, _ in self.calls))
+
+    def test_missing_executable_path_prevents_start(self):
+        with patch.object(runner.sys, "executable", ""):
+            self.assertEqual(runner.main(["start"]), 1)
         self.assertFalse(any(args[-1] == "preflight" for args, _ in self.calls))
 
     def test_missing_session_and_graceful_stop(self):
