@@ -54,7 +54,7 @@ audit_series_per_job = 128
 [scheduling.workers]
 bybit = 4
 mexc = 3
-bitget = 4
+bitget = 2
 hyperliquid = 2
 
 [scheduling.rate_budgets]
@@ -62,7 +62,8 @@ hyperliquid = 2
 # These caps may be lowered, never raised above the verified conservative ceilings.
 bybit = 50
 mexc = 8
-bitget = 18
+# Leave additional headroom for shared-IP throttling and request bursts.
+bitget = 8
 hyperliquid = 1140
 
 [scheduling.batch_candles]

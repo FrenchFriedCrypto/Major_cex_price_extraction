@@ -16,8 +16,9 @@ NATIVE_INTERVALS = {
     "hyperliquid": frozenset(("5m", "15m", "30m", "1h", "2h", "4h", "8h", "12h", "1d", "3d", "1w", "1M")),
 }
 
-DEFAULT_WORKERS = {"bybit": 4, "mexc": 3, "bitget": 4, "hyperliquid": 2}
+DEFAULT_WORKERS = {"bybit": 4, "mexc": 3, "bitget": 2, "hyperliquid": 2}
 MAX_RATE_BUDGETS = {"bybit": 50, "mexc": 8, "bitget": 18, "hyperliquid": 1140}
+DEFAULT_RATE_BUDGETS = {**MAX_RATE_BUDGETS, "bitget": 8}
 MAX_BATCH_CANDLES = {"bybit": 1000, "mexc": 2000, "bitget": 200, "hyperliquid": 5000}
 
 
@@ -181,7 +182,7 @@ def load_config(path: Path, *, data_directory: Path | None = None) -> CollectorC
         _exchange_limits(schedule.get("workers", {}), "workers", DEFAULT_WORKERS,
                          dict.fromkeys(DEFAULT_WORKERS, 16)),
         _exchange_limits(schedule.get("rate_budgets", {}), "rate_budgets",
-                         MAX_RATE_BUDGETS, MAX_RATE_BUDGETS, {"hyperliquid": 104}),
+                         DEFAULT_RATE_BUDGETS, MAX_RATE_BUDGETS, {"hyperliquid": 104}),
         _exchange_limits(schedule.get("batch_candles", {}), "batch_candles",
                          MAX_BATCH_CANDLES, MAX_BATCH_CANDLES),
         _integer(schedule.get("poll_milliseconds", 100), "poll_milliseconds", 10, 5000),

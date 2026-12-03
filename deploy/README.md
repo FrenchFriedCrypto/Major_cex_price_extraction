@@ -204,7 +204,12 @@ The first startup may take time to verify the baseline and recover the archive;
 allow time before interpreting startup lag. Confirm each enabled exchange has
 accepted discovery, actual native 5m and 4h candles, and successful requests;
 review request/cooldown counters, persistent gaps and latest candle lag. Do not
-compensate for failed connectivity by increasing the rate limits. On Windows:
+compensate for failed connectivity by increasing the rate limits. For Bitget,
+the Python collector defaults to eight requests per second and two workers,
+with a shared 10/20/40-second cooldown on consecutive HTTP 429 responses
+(longer `Retry-After` values are honored). If throttling persists, check for
+other consumers on the same public IP and lower the Bitget budget further.
+Stop the collector gracefully before applying config changes. On Windows:
 
 ```powershell
 python download_price_history.py --dry-run

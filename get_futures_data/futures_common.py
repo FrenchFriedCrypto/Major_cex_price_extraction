@@ -57,6 +57,7 @@ OUTPUT_COLUMNS = ["Open time", "Open", "High", "Low", "Close", "Volume", "Close 
 REQUEST_TIMEOUT = 10
 MAX_RETRIES = 3
 RETRY_SLEEP_SECONDS = 1
+BITGET_429_COOLDOWN_SECONDS = 10
 SLEEP_BETWEEN_CALLS = 0.2  # Legacy collectors/reconciliation only.
 DEFAULT_START_DT = datetime(2023, 1, 1, tzinfo=timezone.utc)
 BATCH_CANDLES = 1000
@@ -723,8 +724,15 @@ def request_json_result(
                 retry_after = _retry_after_seconds(response, wall_clock=wall_clock)
                 if retry_after is not None:
                     delay_seconds = max(delay_seconds, retry_after)
-                if response.status_code in {418, 429} and (retry_after is not None or service_request_active()):
-                    cooldown = retry_after if retry_after is not None else delay_seconds
+                bitget_throttled = inferred_exchange == "bitget" and response.status_code == 429
+                if bitget_throttled:
+                    # Bitget can throttle an IP below the published ceiling.
+                    # Back off all local workers, even without Retry-After.
+                    backoff = min(60, BITGET_429_COOLDOWN_SECONDS * 2 ** min(attempt - 1, 3))
+                    delay_seconds = max(delay_seconds, backoff)
+                if response.status_code in {418, 429} and (retry_after is not None or service_request_active()
+                                                           or bitget_throttled):
+                    cooldown = delay_seconds if bitget_throttled or retry_after is None else retry_after
                     limiter = rate_limiter or (reservation.limiter if reservation is not None else None)
                     if limiter is not None:
                         limiter.block_for(cooldown)
