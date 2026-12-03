@@ -22,8 +22,8 @@ INTERVALS = {
 }
 KLINE_LIMIT = 100
 KLINE_END_LAG_MS = 120_000
-# historyKlines is effectively 10 requests/sec by IP; keep a small buffer.
-WEEX_SLEEP_BETWEEN_CALLS = 0.11
+# CCXT cost 25 at 20 ms; shared HTTP-attempt limiter applies the 15% buffer.
+WEEX_SLEEP_BETWEEN_CALLS = 0.0
 
 
 def fetch_klines(symbol: str, api_interval: str, start_ms: int, end_ms: int) -> list[list[object]]:

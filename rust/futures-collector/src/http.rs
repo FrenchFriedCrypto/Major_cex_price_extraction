@@ -215,7 +215,7 @@ impl HttpPool {
                 &config.storage.data_directory,
                 "mexc_contract_detail",
                 1,
-                Duration::from_secs(5),
+                Duration::from_millis(5883), // ceil(5000 / 0.85)
             )?,
         })
     }

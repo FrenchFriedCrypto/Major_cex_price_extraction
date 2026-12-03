@@ -204,7 +204,7 @@ pub fn sync(store: &mut Store, config: &Config, now: i64) -> Result<()> {
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     for &e in &config.collector.exchanges {
         for &i in &config.collector.intervals {
-            let target = clock::settled(i, now, config.delay_ms())?;
+            let target = config.live_target(i, now)?;
             let reachable = documented_floor(e, i, now)?;
             for m in storage::markets(&tx, e)? {
                 let prior: bool = tx.query_row(
@@ -220,7 +220,8 @@ pub fn sync(store: &mut Store, config: &Config, now: i64) -> Result<()> {
                     clock::ceil(i, config.history_start_ms()?)?
                 };
                 let end = if let Some(ended) = m.ended_ms {
-                    target.min(clock::settled(i, ended, config.delay_ms())?)
+                    clock::settled(i, now, config.delay_ms())?
+                        .min(clock::settled(i, ended, config.delay_ms())?)
                 } else {
                     target
                 }
@@ -243,12 +244,7 @@ pub fn sync(store: &mut Store, config: &Config, now: i64) -> Result<()> {
                         clock::advance(
                             i,
                             t,
-                            -i64::from(
-                                config
-                                    .scheduling
-                                    .live_window_candles
-                                    .min(config.batch_limit(e, i)),
-                            ),
+                            -i64::from(config.live_batch_candles(e, i)),
                         )
                         .map(|v| start.max(v).max(reachable.unwrap_or(0)))
                     })
@@ -377,7 +373,12 @@ pub fn next_job(
         let end = s.target.unwrap();
         let mut start = s.reserve.unwrap();
         if s.failures > 0 {
-            start = start.max(clock::advance(s.interval, end, -1)?)
+            // On failure drop the overlap, not the newly closed live group.
+            start = start.max(clock::advance(
+                s.interval,
+                end,
+                -i64::from(config.live_group_candles(s.interval)),
+            )?)
         }
         if let Some(j) = make(s, e, JobKind::Live, start, end) {
             return Ok(Some(j));

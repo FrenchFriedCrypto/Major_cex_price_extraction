@@ -107,6 +107,7 @@ impl Default for Storage {
 pub struct Scheduling {
     pub history_start_date: String,
     pub poll_milliseconds: u32,
+    pub five_minute_live_cadence_seconds: u32,
     pub live_window_candles: u32,
     pub four_hour_stagger_seconds: u32,
     pub four_hour_overdue_seconds: u32,
@@ -135,6 +136,9 @@ impl Default for Scheduling {
         Self {
             history_start_date: "2023-01-01".into(),
             poll_milliseconds: 100,
+            // Configs shared with the Python collector retain per-bar cadence
+            // unless they explicitly opt into Rust's grouped live requests.
+            five_minute_live_cadence_seconds: 300,
             live_window_candles: 2,
             four_hour_stagger_seconds: 900,
             four_hour_overdue_seconds: 600,
@@ -284,6 +288,12 @@ impl Config {
         }
         for (name, val, min, max) in [
             ("poll", x.poll_milliseconds, 10, 5000),
+            (
+                "5m live cadence",
+                x.five_minute_live_cadence_seconds,
+                300,
+                3600,
+            ),
             ("live window", x.live_window_candles, 1, 20),
             ("stagger", x.four_hour_stagger_seconds, 0, 3600),
             ("4h overdue", x.four_hour_overdue_seconds, 0, 86400),
@@ -317,7 +327,42 @@ impl Config {
         ] {
             range(name, val, min, max)?;
         }
+        let cadence = x.five_minute_live_cadence_seconds;
+        ensure!(
+            cadence % 300 == 0 && 3600 % cadence == 0,
+            "5m live cadence must be a multiple of 300 seconds dividing one hour"
+        );
+        if c.intervals.contains(&Interval::M5) {
+            for e in &c.exchanges {
+                ensure!(
+                    x.batch_candles[e] >= cadence / 300,
+                    "{e} batch limit must hold one full 5m live group"
+                );
+            }
+        }
         Ok(())
+    }
+    pub fn live_target(&self, i: Interval, now: i64) -> Result<i64> {
+        let settled = crate::clock::settled(i, now, self.delay_ms())?;
+        if i != Interval::M5 {
+            return Ok(settled);
+        }
+        let cadence_ms = i64::from(self.scheduling.five_minute_live_cadence_seconds) * 1000;
+        ensure!(cadence_ms > 0, "invalid 5m live cadence");
+        settled
+            .checked_sub(settled.rem_euclid(cadence_ms))
+            .context("live target underflow")
+    }
+    pub fn live_group_candles(&self, i: Interval) -> u32 {
+        if i == Interval::M5 {
+            self.scheduling.five_minute_live_cadence_seconds / 300
+        } else {
+            1
+        }
+    }
+    pub fn live_batch_candles(&self, e: Exchange, i: Interval) -> u32 {
+        (self.live_group_candles(i) + self.scheduling.live_window_candles - 1)
+            .min(self.batch_limit(e, i))
     }
     pub fn batch_limit(&self, e: Exchange, i: Interval) -> u32 {
         let configured = self.scheduling.batch_candles[&e];

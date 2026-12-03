@@ -103,14 +103,61 @@ class SharedRateLimiterTests(unittest.TestCase):
         self.assertEqual(starts[:capacity], [0.0] * capacity)
         self.assertEqual(starts[-1], 1.0)
 
-    def test_bitget_shared_limit_is_18_per_second(self):
+    def test_bitget_shared_limit_is_8_per_second(self):
+        self.assertEqual(frl.BITGET_REQUESTS_PER_SECOND, 8)
         self.assert_shared_limit(frl.BITGET_REQUESTS_PER_SECOND)
 
-    def test_bybit_shared_limit_is_50_per_second(self):
+    def test_bybit_shared_limit_is_8_per_second(self):
+        self.assertEqual(frl.BYBIT_REQUESTS_PER_SECOND, 8)
         self.assert_shared_limit(frl.BYBIT_REQUESTS_PER_SECOND)
 
     def test_mexc_shared_limit_is_8_per_second(self):
+        self.assertEqual(frl.MEXC_REQUESTS_PER_SECOND, 8)
         self.assert_shared_limit(frl.MEXC_REQUESTS_PER_SECOND)
+
+    def test_ccxt_buffer_and_batch_dependent_costs(self):
+        self.assertEqual(frl.HYPERLIQUID_WEIGHT_PER_MINUTE, 1020)
+        url = "https://fapi.binance.com/fapi/v1/klines"
+        for count, cost in [(99, 1), (100, 2), (499, 2), (500, 5), (1000, 5), (1001, 10)]:
+            key, seconds = frl.legacy_public_request_interval(url, {"limit": count})
+            self.assertEqual(key, "binance_futures")
+            self.assertAlmostEqual(seconds, 0.05 * cost / 0.85)
+        for url, base in [
+            ("https://api.binance.com/api/v3/klines", 0.02),
+            ("https://api.kraken.com/0/public/OHLC", 1.2),
+            ("https://www.okx.com/api/v5/market/history-candles", 0.11),
+            ("https://api-contract.weex.com/capi/v3/market/historyKlines", 0.5),
+        ]:
+            self.assertAlmostEqual(frl.legacy_public_request_interval(url)[1], base / 0.85)
+
+    def test_ccxt_pacing_preserves_history_when_endpoint_cost_changes(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "tests") as temp_dir:
+            clock = FakeClock()
+            clock.now = 100.0
+            original = frl.CrossProcessRollingRateLimiter
+
+            def limiter(path, capacity, window, **kwargs):
+                return original(path, capacity, window, clock=clock.time, sleeper=clock.sleep)
+
+            with (
+                patch.object(frl, "RATE_LIMIT_STATE_DIR", Path(temp_dir)),
+                patch.object(frl, "CrossProcessRollingRateLimiter", side_effect=limiter),
+            ):
+                frl.acquire_legacy_public_request("https://api.binance.com/api/v3/klines")
+                frl.acquire_legacy_public_request("https://api.binance.com/api/v3/exchangeInfo")
+                self.assertAlmostEqual(clock.now, 100 + 0.2 / 0.85)
+                frl.acquire_legacy_public_request("https://api.binance.com/api/v3/klines")
+                self.assertAlmostEqual(clock.now, 100 + 0.22 / 0.85)
+
+    def test_mexc_detail_upgrade_preserves_existing_request(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "tests") as temp_dir:
+            clock = FakeClock()
+            path = Path(temp_dir) / "mexc_contract_detail.json"
+            old = frl.CrossProcessRollingRateLimiter(path, 1, 5.0, clock=clock.time, sleeper=clock.sleep)
+            old.acquire()
+            new = frl.CrossProcessRollingRateLimiter(path, 1, 5.883, clock=clock.time, sleeper=clock.sleep)
+            new.acquire()
+            self.assertAlmostEqual(clock.now, 5.883)
 
     def test_hyperliquid_full_reservation_and_short_refund(self):
         with tempfile.TemporaryDirectory(dir=ROOT / "tests") as temp_dir:

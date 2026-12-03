@@ -262,9 +262,9 @@ fn python_config_compatible() {
     assert_eq!(c.collector.intervals, [Interval::M5, Interval::H4]);
     assert_eq!(c.collector.exchanges, Exchange::ALL);
     assert_eq!(Config::default().collector.exchanges, Exchange::ALL);
-    assert_eq!(c.scheduling.rate_budgets[&Exchange::Hyperliquid], 1140);
+    assert_eq!(c.scheduling.rate_budgets[&Exchange::Hyperliquid], 1020);
     let mut bad = c.clone();
-    bad.scheduling.rate_budgets.insert(Exchange::Bybit, 51);
+    bad.scheduling.rate_budgets.insert(Exchange::Bybit, 9);
     assert!(bad.validate().is_err());
     let mut bad = c.clone();
     bad.collector.intervals.push(Interval::H8);
@@ -289,6 +289,162 @@ fn calendar_grid_and_settlement() {
         clock::settled(Interval::M5, START + STEP + 30_000, 30_000).unwrap(),
         START + STEP
     );
+}
+
+#[test]
+fn hourly_five_minute_live_batches_preserve_every_bar() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Store::open_replay(root.path(), true).unwrap();
+    let mut cfg = Config::load(Path::new("config.toml"), Some(root.path())).unwrap();
+    assert_eq!(cfg.scheduling.five_minute_live_cadence_seconds, 3600);
+    cfg.collector.exchanges = vec![Exchange::Bybit];
+    cfg.collector.intervals = vec![Interval::M5];
+    cfg.scheduling.revision_enabled = false;
+    cfg.validate().unwrap();
+    let hour = 12 * STEP;
+    let delay = cfg.delay_ms();
+    let next = |store: &Store, at| {
+        scheduler::next_job(
+            store.conn(),
+            &cfg,
+            Exchange::Bybit,
+            at,
+            &BTreeSet::new(),
+            0,
+        )
+        .unwrap()
+    };
+
+    store
+        .apply_snapshot(
+            Exchange::Bybit,
+            &[market("native", "AAA", Some(START), false)],
+            START,
+            &cfg,
+        )
+        .unwrap();
+    // No requests for newly closed 5m candles before the hourly boundary.
+    for now in [START + STEP + delay, START + hour + delay - 1] {
+        scheduler::sync(&mut store, &cfg, now).unwrap();
+        assert!(next(&store, now).is_none());
+    }
+    let first_at = START + hour + delay;
+    scheduler::sync(&mut store, &cfg, first_at).unwrap();
+    let first = next(&store, first_at).unwrap();
+    assert_eq!(first.kind, JobKind::Live);
+    assert_eq!(first.span, Span::new(START, START + hour).unwrap());
+    let candles = (0..12)
+        .map(|n| candle(START + n * STEP, 11.))
+        .collect::<Vec<_>>();
+    store
+        .commit_window(&cfg, &first, &candles, first_at)
+        .unwrap();
+
+    // Neither live nor repair jobs should request the not-yet-due next hour.
+    for now in [first_at + STEP, first_at + hour - 1] {
+        scheduler::sync(&mut store, &cfg, now).unwrap();
+        assert!(next(&store, now).is_none());
+        assert!(
+            scheduler::gaps(store.conn(), first.market_id, Interval::M5)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let second_at = first_at + hour;
+    scheduler::sync(&mut store, &cfg, second_at).unwrap();
+    let second = next(&store, second_at).unwrap();
+    assert_eq!(second.kind, JobKind::Live);
+    assert_eq!(
+        second.span,
+        Span::new(START + hour - STEP, START + 2 * hour).unwrap()
+    );
+    // Failed overlap must not turn the retry into a single-candle request.
+    scheduler::record_failure(
+        &mut store,
+        &cfg,
+        &second,
+        second_at,
+        "partial",
+        "incomplete",
+    )
+    .unwrap();
+    let retry_at = second_at + 5_000;
+    let retry = next(&store, retry_at).unwrap();
+    assert_eq!(retry.kind, JobKind::Live);
+    assert_eq!(
+        retry.span,
+        Span::new(START + hour, START + 2 * hour).unwrap()
+    );
+    let candles = (12..24)
+        .map(|n| candle(START + n * STEP, 11.))
+        .collect::<Vec<_>>();
+    store
+        .commit_window(&cfg, &retry, &candles, retry_at)
+        .unwrap();
+    assert_eq!(
+        storage::coverage(store.conn(), first.market_id, Interval::M5).unwrap(),
+        [Span::new(START, START + 2 * hour).unwrap()]
+    );
+    assert!(
+        scheduler::gaps(store.conn(), first.market_id, Interval::M5)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(next(&store, retry_at).is_none());
+
+    // After downtime, collect the latest hour first, then repair the missed hour.
+    let restart_at = START + 4 * hour + delay;
+    scheduler::sync(&mut store, &cfg, restart_at).unwrap();
+    let live = next(&store, restart_at).unwrap();
+    assert_eq!(live.kind, JobKind::Live);
+    assert_eq!(
+        live.span,
+        Span::new(START + 3 * hour - STEP, START + 4 * hour).unwrap()
+    );
+    let candles = (35..48)
+        .map(|n| candle(START + n * STEP, 11.))
+        .collect::<Vec<_>>();
+    store
+        .commit_window(&cfg, &live, &candles, restart_at)
+        .unwrap();
+    let repair = next(&store, restart_at).unwrap();
+    assert_eq!(repair.kind, JobKind::Repair);
+    assert_eq!(
+        repair.span,
+        Span::new(START + 2 * hour, START + 3 * hour - STEP).unwrap()
+    );
+    let candles = (24..35)
+        .map(|n| candle(START + n * STEP, 11.))
+        .collect::<Vec<_>>();
+    store
+        .commit_window(&cfg, &repair, &candles, restart_at)
+        .unwrap();
+    assert_eq!(
+        storage::coverage(store.conn(), first.market_id, Interval::M5).unwrap(),
+        [Span::new(START, START + 4 * hour).unwrap()]
+    );
+    assert!(next(&store, restart_at).is_none());
+
+    // The 4h schedule and batch size are unchanged.
+    assert_eq!(
+        cfg.live_target(Interval::H4, START + 4 * hour + delay)
+            .unwrap(),
+        START + 4 * hour
+    );
+    assert_eq!(cfg.live_batch_candles(Exchange::Bybit, Interval::H4), 2);
+}
+
+#[test]
+fn hourly_live_cadence_requires_a_complete_group() {
+    let mut cfg = config();
+    cfg.scheduling.five_minute_live_cadence_seconds = 3600;
+    cfg.scheduling.batch_candles.insert(Exchange::Bybit, 11);
+    assert!(cfg.validate().is_err());
+    cfg.scheduling.batch_candles.insert(Exchange::Bybit, 12);
+    assert!(cfg.validate().is_ok());
+    assert_eq!(cfg.live_batch_candles(Exchange::Bybit, Interval::M5), 12);
+    cfg.scheduling.five_minute_live_cadence_seconds = 1500;
+    assert!(cfg.validate().is_err());
 }
 #[test]
 fn exact_validation() {

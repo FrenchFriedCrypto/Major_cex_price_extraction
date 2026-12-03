@@ -122,9 +122,14 @@ impl PersistentLimiter {
             },
             Err(e) => return Err(e.into()),
         };
+        // Preserve existing detail-request history when upgrading the buffer.
+        let widening_mexc_detail = self.path.file_name().and_then(|n| n.to_str())
+            == Some("mexc_contract_detail.json")
+            && state.window_seconds == 5.
+            && self.window == Duration::from_millis(5883).as_secs_f64();
         ensure!(
             state.capacity > 0
-                && state.window_seconds == self.window
+                && (state.window_seconds == self.window || widening_mexc_detail)
                 && state.blocked_until.is_finite(),
             "invalid shared budget metadata"
         );
@@ -139,6 +144,7 @@ impl PersistentLimiter {
         state.events.retain(|e| now - e.time < self.window);
         state.events.sort_by(|a, b| a.time.total_cmp(&b.time));
         state.capacity = self.capacity;
+        state.window_seconds = self.window;
         let out = f(&mut state, now)?;
         crate::archive::atomic_write(
             &self.root,

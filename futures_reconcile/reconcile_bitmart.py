@@ -24,8 +24,8 @@ INTERVALS = {
     "1w": 10080,
 }
 KLINE_LIMIT = 500
-BITMART_RATE_LIMIT_PER_SECOND = 6
-BITMART_SLEEP_BETWEEN_CALLS = 1 / BITMART_RATE_LIMIT_PER_SECOND
+BITMART_RATE_LIMIT_PER_SECOND = 6 * 0.85
+BITMART_SLEEP_BETWEEN_CALLS = 0.0  # Shared HTTP-attempt limiter enforces pacing.
 
 
 def fetch_klines(symbol: str, api_step: int, start_ms: int, end_ms: int) -> list[list[object]]:

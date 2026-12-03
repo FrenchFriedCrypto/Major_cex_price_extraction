@@ -1,6 +1,7 @@
 import csv
 import os
 import time
+import sys
 from pathlib import Path
 from typing import Iterable, Mapping
 
@@ -8,6 +9,9 @@ import requests
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT / 'get_futures_data') not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT / 'get_futures_data'))
+from futures_rate_limit import acquire_legacy_public_request
 SYMBOLS_DIR = PROJECT_ROOT / "Symbols" / "futures"
 DELISTED_DIR_NAME = "Delisted"
 HEADERS = {"Accept": "application/json", "Content-Type": "application/json"}
@@ -104,6 +108,7 @@ def request_json(
 
     for attempt in range(1, MAX_RETRIES + 1):
         try:
+            acquire_legacy_public_request(url, params)
             response = _request(method, url, params, request_headers, timeout, json_body, data)
 
             if _is_retryable_status(response.status_code):

@@ -126,6 +126,26 @@ replay old discovery timestamps into an already populated state. The fixture
 config enables all four exchanges only to exercise the offline adapters. The
 normal TOML also defaults to all four exchanges. Default Rust replay storage is the repository-root `data/rust-replay` (not
 the live Python archive `data/collector`). See [storage layout](../../STORAGE_LAYOUT.md).
+
+### Live 5m collection cadence
+
+The Rust service's `config.toml` sets
+`[scheduling].five_minute_live_cadence_seconds = 3600`. The stored candles
+remain native 5m OHLCV: an hourly batch becomes due 30 seconds after each
+UTC hour boundary and normally retrieves 12 new candles plus one overlapping
+candle (13 total). On retry the overlap can be omitted, but the entire new
+hour remains the live target. The scheduler does not create live or repair
+jobs for candles in the unfinished collection hour; older backfill, repair
+and revision jobs still run independently. Missed hours remain in the
+durable gap queue for repair.
+
+The 4h schedule, worker allocation, exchange budgets and 100 ms internal
+scheduler poll are unchanged. The status report distinguishes actual
+`settled_end_ms` from the scheduled `live_target_ms` so an intentionally
+uncollected intra-hour tail does not count as live lag. Configs without
+the new setting (including the shared Python parity fixtures) retain
+the previous 300-second cadence.
+
 The command arguments `--config` and `--data-directory` share the Python
 semantics. `publish`, `recover`, `prune-hot` and `request-snapshot` are available
 only in Rust replay roots. Read-only `status`

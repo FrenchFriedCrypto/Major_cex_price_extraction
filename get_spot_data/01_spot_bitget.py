@@ -18,8 +18,6 @@ INTERVALS = {
 }
 PREFERRED_SYMBOLS = ("BTCUSDT", "ETHUSDT")
 REQUEST_LIMIT = 1000
-BITGET_RATE_LIMIT_PER_SECOND = 20
-BITGET_SLEEP_BETWEEN_CALLS = 1 / BITGET_RATE_LIMIT_PER_SECOND
 
 
 def fetch_candles(symbol: str, api_interval: str, start_ms: int, end_ms: int, limit: int) -> list[Candle]:
@@ -62,7 +60,6 @@ def main() -> None:
         PREFERRED_SYMBOLS,
         REQUEST_LIMIT,
         parse_common_args(),
-        sleep_between_calls=BITGET_SLEEP_BETWEEN_CALLS,
     )
 
 

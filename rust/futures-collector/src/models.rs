@@ -26,10 +26,10 @@ impl Exchange {
     }
     pub const fn max_rate(self) -> u32 {
         match self {
-            Self::Bybit => 50,
+            Self::Bybit => 8,
             Self::Mexc => 8,
-            Self::Bitget => 18,
-            Self::Hyperliquid => 1140,
+            Self::Bitget => 8,
+            Self::Hyperliquid => 1020,
         }
     }
     pub const fn max_batch(self) -> u32 {

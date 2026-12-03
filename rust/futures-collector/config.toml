@@ -31,6 +31,8 @@ hot_other_hours = 168
 [scheduling]
 history_start_date = "2023-01-01"
 poll_milliseconds = 100
+# Keep native 5m candles, but fetch the completed hour as one live batch.
+five_minute_live_cadence_seconds = 3600
 live_window_candles = 2
 four_hour_stagger_seconds = 900
 four_hour_overdue_seconds = 600
@@ -59,11 +61,11 @@ hyperliquid = 2
 
 [scheduling.rate_budgets]
 # Requests per second for Bybit/MEXC/Bitget; weighted units per minute for Hyperliquid.
-# These caps may be lowered, never raised above the verified conservative ceilings.
-bybit = 50
+# CCXT endpoint pacing at 85% utilization, rounded down for integer budgets.
+bybit = 8
 mexc = 8
-bitget = 18
-hyperliquid = 1140
+bitget = 8
+hyperliquid = 1020
 
 [scheduling.batch_candles]
 bybit = 1000

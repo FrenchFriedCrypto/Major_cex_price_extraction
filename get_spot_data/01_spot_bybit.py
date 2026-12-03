@@ -1,13 +1,6 @@
-import os
 import time
-from pathlib import Path
 
 from spot_common import Candle, parse_common_args, request_json, run_exchange
-
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-STATE_FILE = PROJECT_ROOT / ".bybit_rate_limit_state"
-LOCK_FILE = PROJECT_ROOT / ".bybit_rate_limit.lock"
 
 
 EXCHANGE = "bybit"
@@ -28,83 +21,17 @@ INTERVALS = {
 PREFERRED_SYMBOLS = ("BTCUSDT", "ETHUSDT")
 REQUEST_LIMIT = 1000
 RATE_LIMIT_RETCODE = 10006
-MIN_REQUEST_INTERVAL_SECONDS = 0.25
-LOCK_POLL_SECONDS = 0.02
-LOCK_STALE_SECONDS = 30
 BYBIT_MAX_RATE_LIMIT_RETRIES = 8
 BYBIT_RATE_LIMIT_RETRY_SLEEP_SECONDS = 1.0
-
-
-class _FileLock:
-    def __init__(self, lock_path: Path) -> None:
-        self.lock_path = lock_path
-        self.fd: int | None = None
-
-    def __enter__(self) -> "_FileLock":
-        while True:
-            try:
-                self.fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(self.fd, str(os.getpid()).encode("ascii"))
-                return self
-            except FileExistsError:
-                self._remove_stale_lock()
-                time.sleep(LOCK_POLL_SECONDS)
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
-        try:
-            self.lock_path.unlink()
-        except FileNotFoundError:
-            pass
-
-    def _remove_stale_lock(self) -> None:
-        try:
-            age = time.time() - self.lock_path.stat().st_mtime
-        except FileNotFoundError:
-            return
-        if age <= LOCK_STALE_SECONDS:
-            return
-        try:
-            self.lock_path.unlink()
-        except FileNotFoundError:
-            pass
 
 
 def is_bybit_rate_limit_response(data: object) -> bool:
     return isinstance(data, dict) and data.get("retCode") == RATE_LIMIT_RETCODE
 
 
-def wait_for_bybit_slot(min_interval_seconds: float = MIN_REQUEST_INTERVAL_SECONDS) -> None:
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-
-    with _FileLock(LOCK_FILE):
-        last_request_at = _read_last_request_at()
-        now = time.monotonic()
-        if last_request_at is not None:
-            wait_seconds = min_interval_seconds - (now - last_request_at)
-            if wait_seconds > 0:
-                time.sleep(wait_seconds)
-                now = time.monotonic()
-        STATE_FILE.write_text(f"{now:.9f}", encoding="ascii")
-
-
-def _read_last_request_at() -> float | None:
-    try:
-        value = STATE_FILE.read_text(encoding="ascii").strip()
-    except FileNotFoundError:
-        return None
-    try:
-        return float(value)
-    except ValueError:
-        return None
-
-
 def request_bybit_kline(symbol: str, params: dict) -> object | None:
     data = None
     for attempt in range(1, BYBIT_MAX_RATE_LIMIT_RETRIES + 1):
-        wait_for_bybit_slot()
         data = request_json(KLINE_URL, params=params)
         if not is_bybit_rate_limit_response(data):
             return data

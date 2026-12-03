@@ -59,12 +59,12 @@ hyperliquid = 2
 
 [scheduling.rate_budgets]
 # Requests per second for Bybit/MEXC/Bitget; weighted units per minute for Hyperliquid.
-# These caps may be lowered, never raised above the verified conservative ceilings.
-bybit = 50
+# CCXT endpoint pacing at 85% utilization, rounded down for integer budgets.
+bybit = 8
 mexc = 8
 # Leave additional headroom for shared-IP throttling and request bursts.
 bitget = 8
-hyperliquid = 1140
+hyperliquid = 1020
 
 [scheduling.batch_candles]
 bybit = 1000

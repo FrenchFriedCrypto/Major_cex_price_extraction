@@ -60,7 +60,8 @@ fn interval_status(
     now: i64,
     active: usize,
 ) -> Result<Value> {
-    let target = clock::settled(i, now, cfg.delay_ms())?;
+    let settled = clock::settled(i, now, cfg.delay_ms())?;
+    let target = cfg.live_target(i, now)?;
     let mut stmt=db.prepare("SELECT s.planned_start_ms,s.last_verified_end_ms,s.successful_jobs,s.failed_jobs FROM candle_series s JOIN markets m ON m.id=s.market_id WHERE m.exchange=? AND m.ended_ms IS NULL AND s.interval=?")?;
     let mut rows = stmt.query(params![e.as_str(), i.as_str()])?;
     let mut series = 0;
@@ -113,7 +114,7 @@ fn interval_status(
         .map(|(k, (ranges, candles))| (k, json!({"ranges":ranges,"candles":candles})))
         .collect();
     Ok(
-        json!({"settled_end_ms":target,"active_series":series,"eligible_series":eligible,"unscheduled_markets":active.saturating_sub(series),"series_without_verified_candles":missing,"series_behind":behind,"max_candle_lag_seconds":max_lag,"successful_jobs":successes,"failed_jobs":failures,"gap_ranges_deferred":deferred,"gaps":gap_json}),
+        json!({"settled_end_ms":settled,"live_target_ms":target,"active_series":series,"eligible_series":eligible,"unscheduled_markets":active.saturating_sub(series),"series_without_verified_candles":missing,"series_behind":behind,"max_candle_lag_seconds":max_lag,"successful_jobs":successes,"failed_jobs":failures,"gap_ranges_deferred":deferred,"gaps":gap_json}),
     )
 }
 pub fn report(root: &Path, cfg: &Config) -> Result<Value> {

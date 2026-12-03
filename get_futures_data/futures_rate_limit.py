@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -17,10 +18,12 @@ RATE_LIMIT_STATE_DIR = Path(
     os.environ.get("FUTURES_RATE_LIMIT_STATE_DIR", PROJECT_ROOT / ".futures_rate_limits")
 )
 
-BITGET_REQUESTS_PER_SECOND = 18
-BYBIT_REQUESTS_PER_SECOND = 50
-MEXC_REQUESTS_PER_SECOND = 8
-HYPERLIQUID_WEIGHT_PER_MINUTE = 1_140
+CCXT_UTILIZATION = 0.85
+
+BITGET_REQUESTS_PER_SECOND = math.floor(CCXT_UTILIZATION * 10)  # Shared-IP ceiling.
+BYBIT_REQUESTS_PER_SECOND = math.floor(CCXT_UTILIZATION * 1000 / (20 * 5))
+MEXC_REQUESTS_PER_SECOND = math.floor(CCXT_UTILIZATION * 1000 / (50 * 2))
+HYPERLIQUID_WEIGHT_PER_MINUTE = math.floor(CCXT_UTILIZATION * 1200)
 HYPERLIQUID_CANDLE_LIMIT = 5_000
 HYPERLIQUID_CANDLE_BASE_WEIGHT = 20
 HYPERLIQUID_CANDLE_ITEMS_PER_EXTRA_WEIGHT = 60
@@ -286,7 +289,11 @@ class CrossProcessRollingRateLimiter:
             return {"events": [], "blocked_until": 0.0}
         # A lower service-specific cap must not reset the shared request
         # history/cooldown while a legacy process uses the original cap.
-        if stored_capacity < 1 or stored_window != self.window_seconds:
+        widening_mexc_detail = (
+            self.state_path.name == "mexc_contract_detail.json"
+            and stored_window == 5.0 and self.window_seconds == 5.883
+        )
+        if stored_capacity < 1 or (stored_window != self.window_seconds and not widening_mexc_detail):
             return {"events": [], "blocked_until": 0.0}
         return value
 
@@ -410,7 +417,7 @@ def get_endpoint_rate_limiter(url: str) -> CrossProcessRollingRateLimiter | None
         key = "mexc_contract_detail"
         if key not in _LIMITERS:
             _LIMITERS[key] = CrossProcessRollingRateLimiter(
-                RATE_LIMIT_STATE_DIR / f"{key}.json", 1, 5.0,
+                RATE_LIMIT_STATE_DIR / f"{key}.json", 1, 5.883,  # ceil(5000 / 0.85) ms
                 sleeper=service_aware_sleep,
             )
         return _LIMITERS[key]
@@ -427,3 +434,70 @@ def exchange_from_url(url: str) -> str | None:
     if "api.hyperliquid.xyz" in lowered:
         return "hyperliquid"
     return None
+
+
+def legacy_public_request_interval(url: str, params: dict | None = None) -> tuple[str, float] | None:
+    """CCXT base interval times endpoint cost, divided by utilization.
+
+    The returned key shares pacing across symbol discovery and candle requests
+    for the same market API. Unverified APIs retain their existing policy.
+    """
+    parsed = urlsplit(url)
+    host, path = parsed.hostname, parsed.path.lower()
+    if host == "api.binance.com":
+        key, base, cost = "binance_spot", 0.05, 4 if path.endswith("/exchangeinfo") else 0.4
+    elif host == "fapi.binance.com":
+        limit = int((params or {}).get("limit", 500))
+        cost = 1 if limit <= 99 else 2 if limit <= 499 else 5 if limit <= 1000 else 10
+        key, base, cost = "binance_futures", 0.05, cost if path.endswith("/klines") else 1
+    elif host == "api.mexc.com":
+        key, base, cost = "mexc_spot", 0.05, 25 if path.endswith("/exchangeinfo") else 1
+    elif host == "www.okx.com":
+        key, base, cost = "okx_public", 0.11, 0.5 if path.endswith("/market/candles") else 1
+    elif host == "api.kraken.com":
+        key, base, cost = "kraken_spot", 1.0, 1.2 if path.endswith("/ohlc") else 1
+    elif host == "www.bitstamp.net":
+        key, base, cost = "bitstamp_spot", 0.075, 1
+    elif host == "api.exchange.coinbase.com":
+        key, base, cost = "coinbase_exchange", 0.1, 1
+    elif host == "api.gateio.ws":
+        key, base, cost = "gate_public", 0.05, 1
+    elif host in {"api-pro.hashkey.com", "api-glb.hashkey.com"}:
+        key, base, cost = "hashkey_public", 0.1, 5 if path.endswith("/exchangeinfo") else 1
+    elif host == "api-contract.weex.com":
+        key, base, cost = "weex_futures", 0.02, 25 if path.endswith("/historyklines") else 5
+    elif host == "api-cloud-v2.bitmart.com":
+        # Official futures API: 12 requests/2 seconds for both klines and details.
+        key, base, cost = "bitmart_futures", 2 / 12, 1
+    elif host == "api.coinw.com":
+        # Official futures K-line endpoint: 20 requests/2 seconds.
+        key, base, cost = "coinw_futures", 0.1, 1
+    else:
+        return None
+    return key, base * cost / CCXT_UTILIZATION
+
+
+def acquire_legacy_public_request(url: str, params: dict | None = None) -> None:
+    """Pace each HTTP attempt, including retries and independent processes."""
+    exchange = exchange_from_url(url)
+    if exchange in {"bitget", "bybit"}:
+        get_exchange_rate_limiter(exchange).acquire()
+        return
+    policy = legacy_public_request_interval(url, params)
+    if policy is not None:
+        key, interval = policy
+        limiter = CrossProcessRollingRateLimiter(
+            RATE_LIMIT_STATE_DIR / f"{key}.json", 1, 1.0,
+            sleeper=service_aware_sleep,
+        )
+        # Fixed state schema even when successive endpoint costs differ.
+        # The incoming request's cost controls its spacing from the last one.
+        while True:
+            with limiter._locked_state() as state:
+                now = limiter._clock()
+                last = limiter._valid_number(state.get("last_request_at"), default=0.0)
+                wait = last + interval - now
+                if wait <= 0 or last > now:
+                    state["last_request_at"] = now
+                    return
+            limiter._sleeper(wait)

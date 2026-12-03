@@ -110,7 +110,7 @@ class HyperliquidRateLimitTests(unittest.TestCase):
         self.assertEqual(result, [])
         self.assertEqual(acquired_weights, [104, 104])
         self.assertEqual(request_kwargs["max_retries"], hyperliquid.HYPERLIQUID_MAX_RETRIES)
-        self.assertEqual(request_kwargs["retry_sleep_seconds"], 6)
+        self.assertEqual(request_kwargs["retry_sleep_seconds"], 7)
 
     def test_main_preserves_hyperliquid_symbol_case_and_recent_floor(self):
         start_dt = datetime(2026, 6, 13, tzinfo=timezone.utc)

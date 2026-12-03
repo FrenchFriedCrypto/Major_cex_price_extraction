@@ -24,6 +24,7 @@ try:
         BYBIT_FORBIDDEN_COOLDOWN_SECONDS,
         CrossProcessRollingRateLimiter,
         RateLimitReservation,
+        acquire_legacy_public_request,
         exchange_from_url,
         get_endpoint_rate_limiter,
         get_exchange_rate_limiter,
@@ -36,6 +37,7 @@ except ImportError:
         BYBIT_FORBIDDEN_COOLDOWN_SECONDS,
         CrossProcessRollingRateLimiter,
         RateLimitReservation,
+        acquire_legacy_public_request,
         exchange_from_url,
         get_endpoint_rate_limiter,
         get_exchange_rate_limiter,
@@ -695,6 +697,8 @@ def request_json_result(
                 reservation = callback_value
         check_request_cancelled()
 
+        if use_inferred_rate_limiter and inferred_exchange is None and rate_limiter is None:
+            acquire_legacy_public_request(url, params)
         response = None
         try:
             response = _request(method, url, params, request_headers, timeout, json_body, data)

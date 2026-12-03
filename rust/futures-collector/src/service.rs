@@ -133,7 +133,7 @@ fn fingerprint(
                 (e, i),
                 (
                     version,
-                    clock::settled(i, now, cfg.delay_ms())?,
+                    cfg.live_target(i, now)?,
                     scheduler::documented_floor(e, i, now)?,
                 ),
             );
