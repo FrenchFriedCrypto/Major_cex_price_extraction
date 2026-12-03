@@ -1,0 +1,554 @@
+"""Deterministic offline tests for durable candle scheduling and repairs."""
+
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
+from datetime import datetime, timezone
+import importlib
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "get_futures_data"))
+
+from collector_adapters import ExchangeAdapter
+from collector_archive import ArchivePublisher
+from collector_archive_common import ArchiveError
+from collector_audit import IntegrityAuditor
+from collector_config import load_config
+from collector_health import collector_status
+from collector_markets import Market, hyperliquid_markets, DiscoveryError
+from collector_maintenance import ArchiveMaintenance, enqueue_snapshot_request, read_snapshot_response
+from collector_schedule import CandleJob, SeriesPlanner, documented_history_floor, retreat
+from collector_service import ContinuousCollector, ExchangeWorkerPool
+from collector_state import Registry
+from collector_storage import HotStore
+from futures_collector import DiscoveryScheduler
+from futures_common import FetchResult, FetchStatus, RequestResult, RequestStatus, expected_open_times
+import futures_rate_limit as rate
+
+
+CONFIG = ROOT / "get_futures_data" / "collector.toml"
+STEP = 300000
+FOUR_HOURS = 14400000
+DELAY = 30000
+BASE = int(datetime(2026, 11, 30, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def candle(open_ms, close=10):
+    return [open_ms, 10, 12, 9, close, 1.5]
+
+
+def success(job, *, close=10):
+    return FetchResult.success(candle(t, close) for t in expected_open_times(
+        job.start_ms, job.end_ms, job.interval))
+
+
+class FakeAdapter:
+    def __init__(self, limit=3):
+        self.limit = limit
+    def batch_limit(self, interval):
+        return self.limit
+    def fetch(self, job):
+        return success(job)
+
+
+class DeferredNetwork:
+    def __init__(self):
+        self.calls = []
+    def submit(self, exchange, function, *args):
+        future = Future()
+        self.calls.append((exchange, function, args, future))
+        return future
+
+
+class SchedulingTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        base = load_config(CONFIG, data_directory=Path(self.temp.name))
+        options = replace(base.scheduling, history_start_ms=BASE - 24 * STEP,
+                          four_hour_stagger_seconds=0, revision_enabled=False)
+        self.config = replace(base, exchanges=("bybit",), intervals=("5m",),
+                              scheduling=options, min_free_mib=0, row_group_rows=16, max_file_rows=1024)
+        self.registry = Registry(self.config.state_path)
+        self.addCleanup(lambda: self.registry.db.close())
+        self.now = BASE + 2 * STEP + DELAY
+
+    def markets(self, markets, *, at=BASE, exchange="bybit"):
+        self.registry.apply_snapshot(exchange, markets, at, retry_ms=5000, change_percent=100)
+        return {m["symbol"]: m["id"] for m in self.registry.active_markets(exchange)}
+
+    def service(self):
+        planner = SeriesPlanner(self.config, self.registry, batch_limit=lambda ex, interval: 3,
+                                jitter=lambda seconds: seconds)
+        discovery = DiscoveryScheduler(
+            self.config, self.registry, discover_fn=lambda ex: [Market("test", "TEST")],
+            clock=lambda: self.now)
+        return ContinuousCollector(self.config, self.registry, discovery,
+                                   adapters={ex: FakeAdapter() for ex in self.config.exchanges},
+                                   clock=lambda: self.now, planner=planner)
+
+    def seed(self, market_id, symbol, start, end, interval="5m"):
+        HotStore(self.registry).commit_window(
+            market_id, symbol, interval, start, end,
+            FetchResult.success(candle(t) for t in expected_open_times(start, end, interval)),
+            now_ms=end + DELAY)
+
+    def state(self, market_id, interval="5m"):
+        return dict(self.registry.db.execute("SELECT * FROM candle_series WHERE market_id=? AND interval=?",
+                                             (market_id, interval)).fetchone())
+
+    def test_settlement_and_native_four_hour_stagger(self):
+        self.config = replace(self.config, intervals=("5m", "4h"),
+                              scheduling=replace(self.config.scheduling, four_hour_stagger_seconds=900))
+        ids = self.markets([Market("A", "AAA", listing_ms=BASE),
+                            Market("B", "BBB", listing_ms=BASE)])
+        svc = self.service()
+        svc.planner.sync(BASE + STEP + DELAY - 1)
+        self.assertIsNone(svc.planner.next_live("bybit", BASE + STEP + DELAY - 1))
+        svc.planner.sync(BASE + STEP + DELAY)
+        job = svc.planner.next_live("bybit", BASE + STEP + DELAY)
+        self.assertEqual((job.interval, job.start_ms, job.end_ms), ("5m", BASE, BASE + STEP))
+        svc.planner.sync(BASE + FOUR_HOURS + DELAY)
+        for market_id in ids.values():
+            s = self.state(market_id, "4h")
+            self.assertEqual(s["live_target_ms"], BASE + FOUR_HOURS)
+            self.assertGreaterEqual(s["live_due_ms"], BASE + FOUR_HOURS + DELAY)
+            self.assertLess(s["live_due_ms"], BASE + FOUR_HOURS + DELAY + 900000)
+        self.assertNotEqual(self.state(ids["AAA"], "4h")["live_due_ms"],
+                            self.state(ids["BBB"], "4h")["live_due_ms"])
+        self.assertEqual(svc.planner.next_live("bybit", BASE + FOUR_HOURS + DELAY).interval, "5m")
+
+    def test_outage_coalesces_latest_then_repairs_interior_before_head(self):
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE - 4 * STEP)])["AAA"]
+        self.seed(mid, "AAA", BASE, BASE + STEP)
+        svc = self.service()
+        self.now = BASE + 10 * STEP + DELAY
+        svc.planner.sync(self.now)
+        job = svc.planner.next_live("bybit", self.now)
+        self.assertEqual((job.start_ms, job.end_ms), (BASE + 8 * STEP, BASE + 10 * STEP))
+        self.assertTrue(svc.complete(job, success(job), self.now))
+        gaps = svc.planner.gaps(mid, "5m")
+        self.assertEqual([(g.start_ms, g.end_ms, g.kind) for g in gaps], [
+            (BASE - 4 * STEP, BASE, "backfill"), (BASE + STEP, BASE + 8 * STEP, "repair")])
+        repair = svc.planner.next_background("bybit", self.now)
+        self.assertEqual((repair.kind, repair.start_ms, repair.end_ms), ("repair", BASE + STEP, BASE + 4 * STEP))
+        self.assertTrue(svc.complete(repair, success(repair), self.now))
+        # Reconstruct planner state from durable SQLite after a restart.
+        self.registry.db.close()
+        self.registry = Registry(self.config.state_path)
+        svc = self.service()
+        svc.planner.sync(self.now)
+        self.assertIsNone(svc.planner.next_live("bybit", self.now))
+        self.assertEqual(svc.planner.next_background("bybit", self.now).start_ms, BASE + 4 * STEP)
+
+    def test_partial_live_result_never_commits_and_retries_latest_only(self):
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE)])["AAA"]
+        svc = self.service()
+        svc.planner.sync(self.now)
+        job = svc.planner.next_live("bybit", self.now)
+        self.assertFalse(svc.complete(job, FetchResult.success([candle(BASE + STEP)]), self.now))
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"), [])
+        state = self.state(mid)
+        self.assertEqual(state["last_result"], "partial")
+        self.assertEqual(state["live_failures"], 1)
+        self.assertIsNone(svc.planner.next_live("bybit", state["live_next_attempt_ms"] - 1))
+        self.now = state["live_next_attempt_ms"]
+        retry = svc.planner.next_live("bybit", self.now)
+        self.assertEqual((retry.start_ms, retry.end_ms), (BASE + STEP, BASE + 2 * STEP))
+        self.assertTrue(svc.complete(retry, success(retry), self.now))
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"), [(BASE + STEP, BASE + 2 * STEP)])
+        self.assertEqual([(g.start_ms, g.end_ms) for g in svc.planner.gaps(mid, "5m")], [(BASE, BASE + STEP)])
+
+    def test_retry_state_persists_and_empty_head_is_not_permanent(self):
+        mid = self.markets([Market("A", "AAA")])["AAA"]
+        svc = self.service()
+        svc.planner.sync(self.now)
+        live = svc.planner.next_live("bybit", self.now)
+        svc.complete(live, success(live), self.now)
+        gap = svc.planner.next_background("bybit", self.now)
+        self.assertEqual(gap.kind, "backfill")
+        self.assertFalse(svc.complete(gap, FetchResult.success([]), self.now))
+        deferred = svc.planner.gaps(mid, "5m")
+        self.assertEqual(len(deferred), 1)
+        self.assertEqual((deferred[0].status, deferred[0].failure_kind), ("pending", "empty"))
+        self.assertGreater(deferred[0].next_attempt_ms, self.now)
+        self.registry.db.close()
+        self.registry = Registry(self.config.state_path)
+        svc = self.service()
+        svc.planner.sync(self.now)
+        self.assertEqual(svc.planner.gaps(mid, "5m"), deferred)
+        self.assertIsNone(svc.planner.next_background("bybit", self.now))
+
+    def test_partial_repair_splits_bounded_windows_without_accepting_partial_rows(self):
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE)])["AAA"]
+        self.seed(mid, "AAA", BASE, BASE + STEP)
+        self.seed(mid, "AAA", BASE + 4 * STEP, BASE + 5 * STEP)
+        self.now = BASE + 5 * STEP + DELAY
+        svc = self.service()
+        svc.planner.sync(self.now)
+        job = svc.planner.next_background("bybit", self.now)
+        self.assertEqual((job.kind, job.start_ms, job.end_ms), ("repair", BASE + STEP, BASE + 4 * STEP))
+        self.assertFalse(svc.complete(job, FetchResult.success([candle(BASE + STEP)]), self.now))
+        gap = svc.planner.gaps(mid, "5m")[0]
+        self.assertEqual(gap.batch_limit, 1)
+        self.assertEqual(self.registry.db.execute("SELECT COUNT(*) FROM hot_candles").fetchone()[0], 2)
+        self.now = gap.next_attempt_ms
+        smaller = svc.planner.next_background("bybit", self.now)
+        self.assertEqual(smaller.end_ms - smaller.start_ms, STEP)
+        self.assertTrue(svc.complete(smaller, success(smaller), self.now))
+        self.assertEqual(svc.planner.gaps(mid, "5m")[0].start_ms, BASE + 2 * STEP)
+
+    def test_documented_hyperliquid_retention_and_existing_older_history(self):
+        self.config = replace(self.config, exchanges=("hyperliquid",))
+        floor = documented_history_floor("hyperliquid", "5m", self.now)
+        mid = self.markets([Market("kPEPE", "kPEPE", listing_ms=floor - 10 * STEP,
+                                   settlement="USDC")], exchange="hyperliquid")["kPEPE"]
+        self.seed(mid, "kPEPE", floor - 10 * STEP, floor - 9 * STEP)
+        svc = self.service()
+        svc.planner.sync(self.now)
+        gaps = svc.planner.gaps(mid, "5m")
+        self.assertEqual((gaps[0].start_ms, gaps[0].end_ms, gaps[0].status),
+                         (floor - 9 * STEP, floor, "unreachable"))
+        self.assertEqual(gaps[1].status, "pending")
+        job = svc.planner.next_live("hyperliquid", self.now)
+        self.assertGreaterEqual(job.start_ms, floor)
+        self.now += STEP
+        svc.planner.sync(self.now)
+        self.assertEqual(svc.planner.gaps(mid, "5m")[0].end_ms, floor + STEP)
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"), [(floor - 10 * STEP, floor - 9 * STEP)])
+
+    def test_delisted_inflight_result_discarded_and_relist_reactivates(self):
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE),
+                            Market("B", "BBB", listing_ms=BASE)])["AAA"]
+        svc = self.service()
+        svc.planner.sync(self.now)
+        job = svc.planner.next_live("bybit", self.now)
+        self.assertEqual(job.market_id, mid)
+        self.markets([Market("A", "AAA", listing_ms=BASE, delisted=True),
+                      Market("B", "BBB", listing_ms=BASE)], at=self.now)
+        svc.planner.sync(self.now)
+        self.assertFalse(svc.complete(job, success(job), self.now))
+        self.assertTrue(all(g.status == "inactive" for g in svc.planner.gaps(mid, "5m")))
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"), [])
+        self.markets([Market("A", "AAA", listing_ms=BASE), Market("B", "BBB", listing_ms=BASE)],
+                     at=self.now + 1000)
+        svc.planner.sync(self.now + 1000)
+        self.assertTrue(all(g.status == "pending" for g in svc.planner.gaps(mid, "5m")))
+        self.assertEqual(svc.planner.next_live("bybit", self.now + 1000).market_id, mid)
+
+    def test_unknown_reused_symbol_backfill_cannot_cross_lifecycle_boundary(self):
+        original = self.markets([Market("OLD", "AAA", listing_ms=BASE - STEP)])["AAA"]
+        svc = self.service()
+        svc.planner.sync(self.now)
+        self.markets([Market("NEW", "AAA")], at=self.now + 1000)
+        # Wholesale replacement of a one-symbol universe needs independent confirmation.
+        ids = self.markets([Market("NEW", "AAA")], at=self.now + 6000)
+        self.assertNotEqual(ids["AAA"], original)
+        svc.planner.sync(self.now + 6000)
+        expected = BASE + 3 * STEP
+        self.assertEqual(self.state(ids["AAA"])["planned_start_ms"], expected)
+        self.assertIsNone(svc.planner.next_live("bybit", self.now + 6000))
+
+    def test_revision_updates_only_changed_candles_and_publishes_correction(self):
+        self.config = replace(self.config, scheduling=replace(self.config.scheduling, revision_enabled=True))
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE)])["AAA"]
+        svc = self.service()
+        svc.planner.sync(self.now)
+        live = svc.planner.next_live("bybit", self.now)
+        self.assertTrue(svc.complete(live, success(live), self.now))
+        publisher = ArchivePublisher(self.config, self.registry)
+        first = publisher.publish(self.now, force=True, consolidate=False)
+        self.registry.db.execute("UPDATE candle_series SET revision_due_ms=0 WHERE market_id=?", (mid,))
+        job = svc.planner.next_background("bybit", self.now)
+        self.assertEqual(job.kind, "revision")
+        self.assertTrue(svc.complete(job, success(job), self.now))
+        self.assertEqual(self.registry.db.execute("SELECT MAX(revision) FROM hot_candles").fetchone()[0], 1)
+        unchanged = publisher.publish(self.now + 1000, force=True, consolidate=False)
+        self.assertEqual(first["partitions"][0]["files"], unchanged["partitions"][0]["files"])
+        self.registry.db.execute("UPDATE candle_series SET revision_due_ms=0 WHERE market_id=?", (mid,))
+        correction = svc.planner.next_background("bybit", self.now)
+        self.assertTrue(svc.complete(correction, success(correction, close=11), self.now))
+        changed = publisher.publish(self.now + 2000, force=True, consolidate=False)
+        self.assertNotEqual(changed["partitions"][0]["files"], unchanged["partitions"][0]["files"])
+        self.assertEqual(changed["partitions"][0]["row_count"], 2)
+
+    def test_atomic_scheduler_checkpoint_rollback_on_sql_failure(self):
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE)])["AAA"]
+        svc = self.service()
+        svc.planner.sync(self.now)
+        job = svc.planner.next_live("bybit", self.now)
+        self.registry.db.execute("""CREATE TRIGGER fail_job_checkpoint BEFORE UPDATE OF successful_jobs ON candle_series
+                                 BEGIN SELECT RAISE(ABORT, 'simulated writer failure'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            svc.complete(job, success(job), self.now)
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"), [])
+        self.assertEqual(self.registry.db.execute("SELECT COUNT(*) FROM hot_candles").fetchone()[0], 0)
+        self.assertEqual(self.state(mid)["successful_jobs"], 0)
+
+    def test_dispatch_bounds_priority_and_reserved_live_slot(self):
+        self.config = replace(self.config, scheduling=replace(self.config.scheduling,
+                              workers={**self.config.scheduling.workers, "bybit": 3}))
+        self.markets([Market(str(i), f"S{i}", listing_ms=BASE - 10 * STEP) for i in range(4)])
+        svc = self.service()
+        svc.planner.sync(self.now)
+        network = DeferredNetwork()
+        svc.dispatch(network, self.now)
+        self.assertEqual(len(svc.pending), 3)
+        self.assertTrue(all(job.kind == "live" for job, _ in svc.pending.values()))
+        svc.dispatch(network, self.now)
+        self.assertEqual(len(network.calls), 3)
+        for job, future in svc.pending.values():
+            future.set_result(success(job))
+        svc.harvest(self.now)
+        svc.dispatch(network, self.now)
+        # The fourth live job is prioritized, then two bounded backfills.
+        self.assertEqual(sum(j.kind == "live" for j, _ in svc.pending.values()), 1)
+        self.assertEqual(sum(j.kind == "backfill" for j, _ in svc.pending.values()), 2)
+        for job, future in svc.pending.values():
+            future.set_result(success(job))
+        svc.harvest(self.now)
+        svc.dispatch(network, self.now)
+        self.assertEqual(len(svc.pending), 2)  # idle slot reserved for new live work
+        self.now += STEP
+        svc.planner.sync(self.now)
+        svc.dispatch(network, self.now)
+        self.assertEqual(len(svc.pending), 3)
+        self.assertEqual(sum(j.kind == "live" for j, _ in svc.pending.values()), 1)
+
+    def test_month_end_grace_blocks_unattempted_tail_then_allows_partial(self):
+        end = BASE + 24 * 3600000
+        mid = self.markets([Market("A", "AAA", listing_ms=end - STEP)])["AAA"]
+        svc = self.service()
+        self.now = end + 3600000
+        svc.planner.sync(self.now)
+        self.assertFalse(svc.monthly_ready(self.now))
+        self.assertTrue(svc.monthly_ready(self.now + self.config.scheduling.month_end_grace_seconds * 1000))
+        report = collector_status(self.config, self.registry, now=self.now)
+        self.assertEqual(report["exchanges"]["bybit"]["intervals"]["5m"]["series_behind"], 1)
+
+    def test_overdue_four_hour_has_bounded_share_when_five_minute_backlogged(self):
+        options = replace(self.config.scheduling, five_minute_priority_burst=1,
+                          four_hour_overdue_seconds=0, workers={**self.config.scheduling.workers,"bybit":2})
+        self.config = replace(self.config, intervals=("5m","4h"), scheduling=options)
+        self.markets([Market("A","AAA",listing_ms=BASE), Market("B","BBB",listing_ms=BASE)])
+        self.now = BASE + FOUR_HOURS + DELAY
+        svc = self.service()
+        svc.planner.sync(self.now)
+        network = DeferredNetwork()
+        svc.dispatch(network, self.now)
+        jobs = [args[0] for _,_,args,_ in network.calls]
+        self.assertEqual([j.interval for j in jobs], ["5m","4h"])
+
+    def test_failed_exchange_discovery_does_not_block_other_exchange_jobs(self):
+        self.config = replace(self.config, exchanges=("bybit","mexc"),
+                              scheduling=replace(self.config.scheduling,
+                                  workers={**self.config.scheduling.workers,"bybit":1,"mexc":1}))
+        self.markets([Market("M","M_USDT",listing_ms=BASE)], exchange="mexc")
+        svc = self.service()
+        svc.planner.sync(self.now)
+        network = DeferredNetwork()
+        svc.dispatch(network,self.now)
+        self.assertIn("bybit",svc.discovery.pending)
+        self.assertEqual([job.exchange for job,_ in svc.pending.values()],["mexc"])
+        svc.discovery.pending["bybit"].set_exception(OSError("connection unavailable"))
+        svc.discovery.harvest()
+        for job,future in svc.pending.values():
+            future.set_result(success(job))
+        svc.harvest(self.now)
+        mid = self.registry.active_markets("mexc")[0]["id"]
+        self.assertEqual(self.state(mid)["successful_jobs"],1)
+        self.assertEqual(self.registry.discovery_state("bybit")["version"],0)
+
+    def test_rotating_audit_validates_gap_state_and_pinned_files(self):
+        self.config = replace(self.config, scheduling=replace(self.config.scheduling,
+                              audit_partitions_per_job=1,audit_series_per_job=1))
+        ids = self.markets([Market("A","AAA",listing_ms=BASE-STEP),
+                            Market("B","BBB",listing_ms=BASE-STEP)])
+        svc = self.service()
+        svc.planner.sync(self.now)
+        for _ in range(2):
+            job = svc.planner.next_live("bybit",self.now)
+            svc.complete(job,success(job),self.now)
+        manifest = ArchivePublisher(self.config,self.registry).publish(self.now,force=True,consolidate=False)
+        audit = IntegrityAuditor(self.config,self.registry)
+        first = audit.prepare()
+        self.assertEqual(first.snapshot_id,manifest["snapshot_id"])
+        self.assertEqual(first.series,1)
+        audit.commit(first,self.now)
+        self.assertFalse(audit.is_due(self.now))
+        second = audit.prepare()
+        self.assertNotEqual(first.cursor_json,second.cursor_json)
+        audit.commit(second,self.now+1)
+        self.registry.db.execute("DELETE FROM candle_gaps WHERE market_id=?",(ids["AAA"],))
+        with self.assertRaises(ArchiveError):
+            audit.prepare()
+
+    def test_failed_audit_blocks_archive_until_revalidated_across_restart(self):
+        mid = self.markets([Market("A","AAA",listing_ms=BASE-STEP)])["AAA"]
+        svc = self.service()
+        svc.planner.sync(self.now)
+        job = svc.planner.next_live("bybit",self.now)
+        svc.complete(job,success(job),self.now)
+        publisher = ArchivePublisher(self.config,self.registry)
+        before = publisher.publish(self.now,force=True,consolidate=False)
+        self.registry.db.execute("DELETE FROM candle_gaps WHERE market_id=?",(mid,))
+        maintenance = ArchiveMaintenance(self.config,self.registry,clock=lambda:self.now)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            maintenance.tick(executor)
+            self.assertEqual(maintenance.kind,"audit")
+            with self.assertRaises(ArchiveError):
+                maintenance.future.result(timeout=10)
+            maintenance.tick(executor)
+        self.assertTrue(maintenance.audit_blocked)
+        self.assertIsNotNone(self.registry.db.execute(
+            "SELECT audit_last_error FROM collector_runtime").fetchone()[0])
+        # A new owner restores the persisted integrity block and refuses a
+        # fresh snapshot while the still-inconsistent gap queue is audited.
+        maintenance = ArchiveMaintenance(self.config,self.registry,clock=lambda:self.now)
+        token = enqueue_snapshot_request(self.config,now_ms=self.now)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            maintenance.tick(executor)
+            self.assertEqual(read_snapshot_response(self.config,token)["status"],"unavailable")
+            with self.assertRaises(ArchiveError):
+                maintenance.future.result(timeout=10)
+            maintenance.tick(executor)
+        self.assertEqual(publisher.verify_current(),before)
+
+    def test_real_worker_service_loop_discovery_collection_and_publication(self):
+        self.config = replace(self.config,scheduling=replace(self.config.scheduling,
+                              backfill_enabled=False,repair_enabled=False,audit_enabled=False,
+                              workers={**self.config.scheduling.workers,"bybit":1},poll_milliseconds=10))
+        stop = threading.Event()
+        class StopAfterOne(FakeAdapter):
+            def fetch(self,job):
+                stop.set()
+                return success(job)
+        discovery = DiscoveryScheduler(self.config,self.registry,
+                                       discover_fn=lambda ex:[Market("A","AAA",listing_ms=BASE)],
+                                       clock=lambda:self.now)
+        svc = ContinuousCollector(self.config,self.registry,discovery,
+                                  adapters={"bybit":StopAfterOne()},clock=lambda:self.now)
+        timer = threading.Timer(10,stop.set)
+        timer.start()
+        try:
+            svc.run(stop)
+        finally:
+            timer.cancel()
+        mid = self.registry.active_markets("bybit")[0]["id"]
+        self.assertEqual(HotStore(self.registry).coverage(mid,"5m"),[(BASE,BASE+2*STEP)])
+        self.assertEqual(self.state(mid)["successful_jobs"],1)
+        publisher = ArchivePublisher(self.config,self.registry)
+        snapshot = publisher.publish(self.now+1000,force=True,consolidate=False)
+        part = next(p for p in snapshot["partitions"] if p["interval"]=="5m")
+        self.assertEqual(part["row_count"],2)
+        self.assertEqual(publisher.verify_current(),snapshot)
+
+    def test_schema_two_migration_keeps_archive_and_hot_coverage(self):
+        mid = self.markets([Market("A","AAA",listing_ms=BASE)])["AAA"]
+        self.seed(mid,"AAA",BASE,BASE+STEP)
+        publisher = ArchivePublisher(self.config,self.registry)
+        snapshot = publisher.publish(self.now,force=True,consolidate=False)
+        for table in ("candle_gaps","candle_series","collector_runtime"):
+            self.registry.db.execute(f"DROP TABLE {table}")
+        self.registry.db.execute("PRAGMA user_version=2")
+        self.registry.db.close()
+        self.registry = Registry(self.config.state_path)
+        svc = self.service()
+        svc.planner.sync(self.now)
+        self.assertEqual(self.registry.db.execute("PRAGMA user_version").fetchone()[0],4)
+        self.assertEqual(self.state(mid)["last_verified_end_ms"],BASE+STEP)
+        self.assertEqual(ArchivePublisher(self.config,self.registry).verify_current(),snapshot)
+
+
+class ExchangeAndRateTests(unittest.TestCase):
+    def test_opt_in_hyperliquid_native_metadata_and_half_open_request(self):
+        payload = {"universe": [{"name": "kPEPE", "szDecimals": 0},
+                                {"name": "OLD", "szDecimals": 1, "isDelisted": True}]}
+        markets = hyperliquid_markets(payload)
+        self.assertEqual([(m.symbol, m.settlement, m.delisted) for m in markets],
+                         [("kPEPE", "USDC", False), ("OLD", "USDC", True)])
+        with self.assertRaises(DiscoveryError):
+            hyperliquid_markets({"universe": [{"name": "@1", "szDecimals": 0}]})
+        conf = load_config(CONFIG)
+        adapter = ExchangeAdapter("hyperliquid", conf)
+        job = CandleJob("hyperliquid", 1, "kPEPE", "kPEPE", "5m", BASE, BASE + STEP, "live")
+        with patch.object(adapter.module, "post_info", return_value=[
+            {"s":"kPEPE", "i":"5m", "t":BASE, "T":BASE+STEP-1, "o":"10", "h":"12",
+             "l":"9", "c":"10", "v":"1.5"}]) as request:
+            result = adapter.fetch(job)
+        self.assertTrue(result.succeeded)
+        self.assertEqual(request.call_args.args[0]["req"]["endTime"], BASE + STEP - 1)
+        self.assertEqual(result.rows[0][-1], "1.5")
+
+    def test_active_adapter_request_parameters_and_malformed_empty_distinction(self):
+        cfg = load_config(CONFIG)
+        bybit = ExchangeAdapter("bybit", cfg)
+        job = CandleJob("bybit", 1, "BTC", "BTCUSDT", "4h", BASE, BASE + FOUR_HOURS,"live")
+        with patch.object(bybit.module, "request_bybit_kline", return_value=RequestResult(
+            RequestStatus.SUCCESS, {"retCode": 0, "result": {"list": [[BASE,"10","12","9","10","2","20"]]}})) as request:
+            result = bybit.fetch(job)
+        self.assertEqual(result.rows[0][-1], "20")
+        self.assertEqual(request.call_args.args[1]["interval"], "240")
+        mexc = ExchangeAdapter("mexc", cfg)
+        job = replace(job, exchange="mexc", symbol="BTC_USDT")
+        with patch.object(mexc.module, "request_json", return_value={"success":True,"data":{
+            "time":[BASE//1000],"open":[10],"high":[12],"low":[9],"close":[10],"vol":[2],"amount":[20]}}) as request:
+            result = mexc.fetch(job)
+        self.assertEqual(result.rows[0][-1], 20)
+        self.assertEqual(request.call_args.kwargs["params"]["interval"], "Hour4")
+        with patch.object(mexc.module, "request_json", return_value={"success":True,"data":{}}):
+            self.assertEqual(mexc.fetch(job).status, FetchStatus.TERMINAL_FAILURE)
+        bitget = ExchangeAdapter("bitget", cfg)
+        job = replace(job, exchange="bitget", symbol="BTCUSDT")
+        with patch.object(bitget.module, "request_json", return_value={"code":"00000","data":[]}):
+            self.assertEqual(bitget.fetch(job).status, FetchStatus.SUCCESS_EMPTY)
+        with patch.object(bitget.module, "request_json", return_value={"code":"00000"}):
+            self.assertEqual(bitget.fetch(job).status, FetchStatus.TERMINAL_FAILURE)
+        self.assertEqual(bitget.batch_limit("1M"), 2)
+
+    def test_shared_rate_budget_history_survives_lower_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = [100.0]
+            def sleep(seconds):
+                clock[0] += seconds
+            path = Path(tmp) / "shared.json"
+            hi = rate.CrossProcessRollingRateLimiter(path, 4, 1, clock=lambda: clock[0], sleeper=sleep)
+            lo = rate.CrossProcessRollingRateLimiter(path, 2, 1, clock=lambda: clock[0], sleeper=sleep)
+            hi.acquire(1)
+            hi.acquire(1)
+            lo.acquire(1)
+            self.assertGreaterEqual(clock[0], 101)
+            self.assertEqual(len(hi.snapshot()), 1)
+
+    def test_network_worker_reuses_connection_and_shutdown_interrupts_rate_wait(self):
+        cfg = load_config(CONFIG)
+        cfg = replace(cfg, exchanges=("bybit",), scheduling=replace(cfg.scheduling,
+                      workers={**cfg.scheduling.workers, "bybit":1}))
+        stop = threading.Event()
+        pool = ExchangeWorkerPool(cfg, stop)
+        try:
+            import futures_common
+            first = pool.submit("bybit", lambda: id(futures_common._HTTP_SESSION.session)).result(timeout=5)
+            second = pool.submit("bybit", lambda: id(futures_common._HTTP_SESSION.session)).result(timeout=5)
+            self.assertEqual(first, second)
+            started = threading.Event()
+            def long_wait():
+                started.set()
+                rate.service_aware_sleep(600)
+            future = pool.submit("bybit", long_wait)
+            self.assertTrue(started.wait(5))
+            stop.set()
+            with self.assertRaises(rate.RequestCancelled):
+                future.result(timeout=5)
+        finally:
+            pool.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

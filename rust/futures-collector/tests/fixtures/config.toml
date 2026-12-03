@@ -1,0 +1,8 @@
+# Offline fixture configuration, not a live rollout profile.
+[collector]
+exchanges = ["bybit", "mexc", "bitget", "hyperliquid"]
+intervals = ["5m", "4h"]
+
+[storage]
+data_directory = "./unused"
+min_free_mib = 0

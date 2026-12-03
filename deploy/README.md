@@ -1,0 +1,212 @@
+# Linux Python collector deployment and acceptance
+
+The service is **not** enabled automatically. Deploy only after the complete
+local migration has been independently verified and activated; keep the legacy
+databases, old launcher and backups until Python acceptance is signed off.
+Never run both legacy and new collectors against the same exchange budgets.
+
+## 1. Finish the local migration gate
+
+From the Windows `Major_cex_price_extraction` repository, the complete stage
+created on 2026-12-02 is `data/migration-full-20261202`. All 43 databases
+(592,079,131 rows) are staged. The independent verification was intentionally
+stopped before completion at the operator's request. Resume the **full**
+independent verification and then activate, in that order:
+
+```powershell
+python get_futures_data/collector_migration.py --source ../Strategies/data/futures --symbols Symbols/futures --config data/migration-full-runtime-20261202.toml --stage-directory data/migration-full-20261202 verify
+# Proceed only if the command succeeds and the report status is verified.
+python get_futures_data/collector_migration.py --source ../Strategies/data/futures --symbols Symbols/futures --config data/migration-full-runtime-20261202.toml --stage-directory data/migration-full-20261202 activate
+python get_futures_data/collector_deploy.py --config data/migration-full-runtime-20261202.toml --data-directory data/migration-full-20261202 --verify-snapshot preflight
+```
+
+The migration verifies every source row and preserves invalid/noncanonical
+records separately. `activate` requires all datasets, verified state and
+unchanged source fingerprints; no bypass is provided. Activation does not start
+the service or alter the original databases. The runtime TOML above is solely
+for the Windows migration (6 GiB / four threads); the service uses the normal
+config with an initially conservative archive memory limit.
+
+## 2. Prepare a Linux host
+
+Requirements: a systemd-based Linux VM, Python 3.11+ with venv/pip, network and
+DNS access to the enabled exchanges, time synchronization, and sufficient RAM
+and SSD storage for the archive, hot SQLite/WAL, temporary compaction and
+retained generations. The staged referenced price Parquet files alone occupy
+about 11.52 GiB, not including operational reserves, backups or transient files.
+Start with at least the plan's storage headroom and measure actual usage.
+
+Use the **existing non-root SSH account configured in `connect_vm.py`** for
+both the collector service and Windows downloader. This is intentional: snapshot
+requests/pins and atomic manifests (owner-only files) have the same owner. Do
+not copy SSH secrets into code, config, the VM or logs. Keep the repository and
+runtime data separate.
+
+Copy the Python repository source (not the local `data/`, `.env`, downloaded
+files or caches) to the VM. Run from the repository on Linux:
+
+```bash
+sudo bash deploy/install-linux.sh <existing-ssh-user>
+sudo systemctl cat futures-collector.service
+```
+
+The installer installs Python source in `/opt/futures-collector/app`, a virtual
+environment in `/opt/futures-collector/venv`, the config in
+`/etc/futures-collector/collector.toml`, and a systemd unit. It refuses to
+overwrite an existing installation/config or change another user's data
+ownership. It runs `systemd-analyze verify` and reloads systemd definitions, but
+does **not** start or enable the service. Inspect/edit configuration before
+cutover; the systemd sandbox allows writes only to `/var/lib/futures-collector`.
+Default live collection remains Bybit/MEXC/Bitget with native 5m and 4h;
+historical Hyperliquid is retained but live Hyperliquid remains opt-in.
+The service sets `FUTURES_RATE_LIMIT_STATE_DIR` to a persistent, separate path.
+
+**Measured archive RAM note for VM acceptance:** the real 8,647,550-row MEXC
+5m October 2026 month safely failed Python compaction at the repository's
+1 GiB DuckDB archive setting and at 2 GiB with two threads on Windows. A
+separate 4 GiB setting succeeded, with approximately 2.7 GiB process peak
+working set. Inspect the actual VM RAM/headroom and measure this monthly
+rewrite before accepting the service; a VM with only 4 GiB total RAM is not
+a safe assumption for a 4 GiB archive cap. The production config was not
+changed during benchmarking. See [real production parity and release results](../rust/futures-collector/PRODUCTION_PARITY_RESULTS.md).
+
+## 3. Transfer the activated baseline, then verify on Linux
+
+Before copying, ensure the local migration process has exited, verification and
+activation succeeded, and no process is writing the stage. Transfer to a new
+incoming directory as the SSH user, **not** the final live path. For example,
+in PowerShell from the repository (substitute the existing SSH destination):
+
+```powershell
+$Stage = (Resolve-Path data/migration-full-20261202).Path
+$Vm = '<existing-ssh-user>@<existing-vm-host>'
+ssh $Vm 'umask 077; mkdir /var/lib/futures-collector/incoming-20261202'
+scp -r "$Stage/futures" "$Stage/legacy" "$Stage/metadata" "${Vm}:/var/lib/futures-collector/incoming-20261202/"
+```
+
+`staging/` is intentionally excluded (it may contain abandoned scratch files).
+For a more resumable transfer use your existing SSH/rsync setup against the
+same three directories. Keep the local original and the activated baseline as
+backups. On the VM as that SSH user:
+
+```bash
+PY=/opt/futures-collector/venv/bin/python
+APP=/opt/futures-collector/app/get_futures_data
+CFG=/etc/futures-collector/collector.toml
+STATE=/var/lib/futures-collector
+export FUTURES_RATE_LIMIT_STATE_DIR="$STATE/rate-limits"
+"$PY" "$APP/collector_deploy.py" --config "$CFG" --data-directory "$STATE/incoming-20261202" --verify-snapshot preflight
+# Only after successful preflight, and only if the final directory is absent:
+test ! -e "$STATE/data" && test ! -L "$STATE/data" && mv -- "$STATE/incoming-20261202" "$STATE/data"
+"$PY" "$APP/collector_deploy.py" --config "$CFG" preflight
+```
+
+The transferred snapshot must match the committed catalog, immutable manifest
+and every referenced file SHA-256. `preflight` refuses an empty or unactivated
+archive; normal boot permits the service to recover a catalog-committed
+publication whose pointer write was interrupted. Never copy a changing SQLite
+database or substitute an unverified snapshot. If the destination already
+exists, stop and audit its identity; do not overwrite it.
+
+## 4. Controlled cutover and live smoke test
+
+Check the actual VM SSH connection (`python download_price_history.py --dry-run`
+from Windows AData), access to each enabled exchange, and local time/NTP. Keep
+the previous job available, but stop its actual running schedule/launcher
+before starting the new collector so it cannot double API load. Starting the
+service **is** the live cutover; do not start before preflight succeeds.
+
+```bash
+sudo systemctl start futures-collector.service
+sudo systemctl status futures-collector.service
+sudo journalctl -u futures-collector.service -f
+```
+
+From a separate shell as the SSH user (set `PY`, `APP`, `CFG`, `STATE` and the
+rate-limit environment as above):
+
+```bash
+"$PY" "$APP/futures_collector.py" --config "$CFG" collector-status
+"$PY" "$APP/collector_deploy.py" --config "$CFG" sample
+"$PY" "$APP/futures_collector.py" --config "$CFG" --request-timeout 600 request-snapshot
+```
+
+The first startup may take time to verify the baseline and recover the archive;
+allow time before interpreting startup lag. Confirm each enabled exchange has
+accepted discovery, actual native 5m and 4h candles, and successful requests;
+review request/cooldown counters, persistent gaps and latest candle lag. Do not
+compensate for failed connectivity by increasing the rate limits. On Windows:
+
+```powershell
+python download_price_history.py --dry-run --remote-dir /var/lib/futures-collector/data
+python download_price_history.py --remote-dir /var/lib/futures-collector/data
+python download_price_history.py --remote-dir /var/lib/futures-collector/data
+```
+
+Check the first committed transfer and the second incremental transfer, including
+fresh snapshot status, manifest hashes and no duplicate/obsolete active files.
+
+## 5. Multi-day acceptance and failure drills
+
+`collector_deploy.py sample` returns JSON and a nonzero exit code on health
+alarms. `soak` collects timestamped JSONL evidence (including the snapshot ID,
+partial-partition count and live/repair/storage statistics) and reports the sample
+and alarm counts; it does not change collector state or API activity. Choose a
+new evidence file; it refuses to overwrite earlier evidence. Start **after**
+the startup catch-up and allow the full interval (for example 72 hours):
+
+```bash
+"$PY" "$APP/collector_deploy.py" --config "$CFG" --duration-hours 72 --sample-seconds 60 --output "$STATE/acceptance-soak.jsonl" soak
+```
+
+Thresholds (adjust explicitly and document the reason): discovery and snapshot
+maximum age 26 hours, largest latest-candle lag 900s for 5m and 1800s for 4h,
+fresh collector heartbeat, no discovery/runtime/audit errors, and the configured
+minimum free disk. Historical backfill is not counted as latest-candle lag;
+unexplained gaps still must be tracked and repaired. Alarm samples during
+intentional fault drills are expected; save those separately from a clean soak.
+
+Before accepting Python, record evidence for each item:
+
+| Drill | Required result |
+| --- | --- |
+| SIGTERM (`sudo systemctl stop`) | Network requests stop, committed data stays consistent, clean stop; restart catches up. |
+| Unplanned exit (on an isolated test root/VM) | Automatic restart recovers catalog/pointer and durable coverage; no visible partial files. |
+| VM reboot (scheduled) | After a successful smoke test, explicitly enable the unit for this drill; service starts exactly once after networking and catches missed 08:00 discovery and candle targets. |
+| Simulated network failure/one failed exchange (isolated) | Other exchanges proceed; failed ranges remain pending and retry; no checkpoints advanced on failure. |
+| Simulated closed UTC month on fixture data | Previous-month compaction is idempotent, partial coverage explicit, late repairs replace generation; use `tests/test_collector_archive.py` and `tests/test_collector_schedule.py` without altering production clocks. |
+| Archive/disk | Verify snapshot, observe disk headroom, compare current vs. previous verified revisions; retain superseded files and original databases. |
+| Windows downloader | Initial, incremental, on-demand snapshot, restart/disconnect and pinned compaction-aware download. |
+| Multi-day soak | Real 5m/4h coverage, daily discovery/publication, acceptable lag, bounded CPU/RSS/disk; all unexpected alarms investigated. |
+
+Do not deliberately kill the production VM or simulate disk-full against the
+only copy of data. Planned fault drills need isolated fixtures or an explicit
+maintenance window and a backup. For final acceptance, rerun the full offline
+test suite and verify the committed snapshot; save logs, soak evidence, and
+measured latency/storage. Enable boot startup explicitly after the smoke test
+and before the planned reboot drill; leave it enabled only if acceptance passes:
+
+```bash
+sudo systemctl enable futures-collector.service
+sudo systemctl is-enabled futures-collector.service
+```
+
+## Operating and rollback commands
+
+`sudo systemctl stop|start|restart|status futures-collector.service`,
+`sudo journalctl -u futures-collector.service --since '24 hours ago'`, and
+`collector-status` are the normal operating tools. CLI mutations such as
+`compact-once` require the single writer to be stopped; use `request-snapshot`
+while the service runs. Keep the service stopped during backup/restore unless
+using a verified committed immutable snapshot with its correct catalog backup.
+
+If cutover fails, stop/disable the new service and restore the old launcher
+against its unchanged legacy databases. Do not delete the new stage, baseline,
+or any prior data. For code upgrades, stop the service, back up the installed
+code/config and state catalog consistently, prepare a new code/venv installation
+with matching dependencies, verify it on an isolated copy, then perform an
+explicit controlled replacement/restart. Do not rerun the installer over an
+existing tree. The operator has approved isolated Rust development in parallel
+with manual Python acceptance. Rust cannot yet write the Python archive or
+replace this service; production switching remains blocked until both the
+Python acceptance gate and Rust parity/acceptance pass.

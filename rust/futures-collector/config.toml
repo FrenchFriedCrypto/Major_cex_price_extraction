@@ -1,0 +1,72 @@
+[collector]
+exchanges = ["bybit", "mexc", "bitget"]
+intervals = ["5m", "4h"]
+settlement_delay_seconds = 30
+
+[market_discovery]
+timezone = "Asia/Kuala_Lumpur"
+refresh_time = "08:00"
+retry_seconds = 300
+max_universe_change_percent = 20
+max_workers = 3
+
+[storage]
+# Rust parity work must never write the Python collector or migration root.
+data_directory = "./data/replay"
+daily_publication_time = "03:00"
+monthly_consolidation_time = "09:00"
+compression_level = 3
+row_group_rows = 122880
+max_file_rows = 4915200
+archive_memory_mib = 1024
+archive_threads = 2
+min_free_mib = 1024
+maintenance_poll_seconds = 30
+retirement_min_age_days = 7
+retirement_retain_recent = 2
+hot_5m_hours = 48
+hot_4h_hours = 168
+hot_other_hours = 168
+
+[scheduling]
+history_start_date = "2023-01-01"
+poll_milliseconds = 100
+live_window_candles = 2
+four_hour_stagger_seconds = 900
+four_hour_overdue_seconds = 600
+five_minute_priority_burst = 20
+background_worker_limit = 3
+retry_base_seconds = 5
+retry_max_seconds = 3600
+empty_retry_seconds = 1800
+terminal_retry_seconds = 300
+revision_candles = 12
+revision_cadence_seconds = 14400
+repair_enabled = true
+backfill_enabled = true
+revision_enabled = true
+month_end_grace_seconds = 1800
+audit_enabled = true
+audit_cadence_seconds = 604800
+audit_partitions_per_job = 8
+audit_series_per_job = 128
+
+[scheduling.workers]
+bybit = 4
+mexc = 3
+bitget = 4
+hyperliquid = 2
+
+[scheduling.rate_budgets]
+# Requests per second for Bybit/MEXC/Bitget; weighted units per minute for Hyperliquid.
+# These caps may be lowered, never raised above the verified conservative ceilings.
+bybit = 50
+mexc = 8
+bitget = 18
+hyperliquid = 1140
+
+[scheduling.batch_candles]
+bybit = 1000
+mexc = 2000
+bitget = 200
+hyperliquid = 5000

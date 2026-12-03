@@ -1,4 +1,13 @@
-from usdt_common import request_json, update_symbol_files
+import importlib
+from pathlib import Path
+import sys
+
+COLLECTOR_DIR = Path(__file__).resolve().parents[1] / "get_futures_data"
+if str(COLLECTOR_DIR) not in sys.path:
+    sys.path.insert(0, str(COLLECTOR_DIR))
+
+from collector_markets import DiscoveryError, hyperliquid_markets
+from usdt_common import update_symbol_files
 
 
 HOST = "https://api.hyperliquid.xyz"
@@ -9,29 +18,18 @@ CSV_FILENAME = "hyperliquid_symbols.csv"
 
 
 def post_info(payload: dict) -> object | None:
-    return request_json(INFO_URL, method="POST", json_body=payload)
+    # Shared weighted IP budget with the continuous and legacy candle paths.
+    return importlib.import_module("01_futures_hyperliquid").post_info(payload)
 
 
 def get_symbols() -> None:
-    data = post_info({"type": "meta"})
-    if not isinstance(data, dict):
-        print("Unexpected Hyperliquid metadata response.")
+    try:
+        markets = hyperliquid_markets(post_info({"type": "meta"}))
+    except DiscoveryError as exc:
+        print(exc)
         return
 
-    universe = data.get("universe", [])
-    if not isinstance(universe, list):
-        print("Unexpected Hyperliquid universe format.")
-        return
-
-    symbols = []
-    for item in universe:
-        if not isinstance(item, dict) or item.get("isDelisted") is True:
-            continue
-        symbol = item.get("name")
-        if isinstance(symbol, str) and symbol.strip():
-            # Hyperliquid candleSnapshot expects the perp coin name from meta, e.g. BTC.
-            symbols.append(symbol.strip())
-
+    symbols = [market.symbol for market in markets if not market.delisted]
     update_symbol_files(CSV_FILENAME, symbols, preserve_case=True, replace_source=True)
 
 

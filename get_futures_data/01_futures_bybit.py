@@ -6,6 +6,8 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
+from collector_markets import (DiscoveryError, Market, export_legacy_symbols, bybit_markets, fetch_bybit_instruments)
+
 from futures_common import (
     DEFAULT_START_DT,
     FetchResult,
@@ -30,6 +32,8 @@ from futures_rate_limit import (
     BYBIT_REQUESTS_PER_SECOND,
     CrossProcessRollingRateLimiter,
     get_exchange_rate_limiter,
+    service_aware_sleep,
+    service_request_active,
 )
 
 
@@ -96,68 +100,27 @@ _ORIGINAL_PROCESS_SYMBOL = process_symbol
 # =============================================================================
 
 def fetch_instruments() -> list[dict] | None:
-    instruments: list[dict] = []
-    cursor = None
+    try:
+        return fetch_bybit_instruments(request_json, INSTRUMENTS_URL, INSTRUMENT_PAGE_LIMIT)
+    except DiscoveryError as exc:
+        print(exc)
+        return None
 
-    while True:
-        params = {
-            "category": "linear",
-            "status": "Trading",
-            "limit": INSTRUMENT_PAGE_LIMIT,
-        }
-        if cursor:
-            params["cursor"] = cursor
 
-        data = request_json(INSTRUMENTS_URL, params=params)
-        if not isinstance(data, dict):
-            print("Unexpected Bybit instrument response format.")
-            return None
-        if data.get("retCode") != 0:
-            print(
-                f"Bybit instrument API error: "
-                f"{data.get('retCode')} {data.get('retMsg')}"
-            )
-            return None
-
-        result = data.get("result", {})
-        if not isinstance(result, dict):
-            print("Unexpected Bybit instrument result format.")
-            return None
-
-        page = result.get("list", [])
-        if isinstance(page, list):
-            instruments.extend(item for item in page if isinstance(item, dict))
-
-        cursor = result.get("nextPageCursor")
-        if not cursor:
-            return instruments
+def discover_markets(*, strict: bool = True) -> list[Market]:
+    instruments = fetch_instruments()
+    if instruments is None:
+        raise DiscoveryError("Bybit discovery failed")
+    return bybit_markets(instruments, strict=strict)
 
 
 def refresh_symbols() -> None:
-    instruments = fetch_instruments()
-    if instruments is None:
+    try:
+        markets = discover_markets(strict=False)
+    except DiscoveryError as exc:
+        print(exc)
         return
-
-    symbols: list[str] = []
-    listing_times_ms: dict[str, object] = {}
-    for item in instruments:
-        symbol = item.get("symbol")
-        if not (
-            isinstance(symbol, str)
-            and symbol.endswith("USDT")
-            and item.get("quoteCoin") == "USDT"
-            and item.get("settleCoin") == "USDT"
-            and item.get("status") == "Trading"
-        ):
-            continue
-
-        symbols.append(symbol)
-        launch_time = item.get("launchTime")
-        if str(launch_time or "").strip():
-            listing_times_ms[symbol] = launch_time
-
-    update_symbol_files(SYMBOLS_CSV, symbols)
-    update_symbol_listing_metadata(SYMBOLS_CSV, listing_times_ms)
+    export_legacy_symbols(markets, SYMBOLS_CSV, update_symbol_files, update_symbol_listing_metadata)
 
 
 # =============================================================================
@@ -224,13 +187,15 @@ def request_bybit_kline(
             return last_result
 
         delay_seconds = BYBIT_RATE_LIMIT_RETRY_SLEEP_SECONDS * attempt
+        if service_request_active():
+            (rate_limiter or get_exchange_rate_limiter(EXCHANGE)).block_for(delay_seconds)
         if attempt < BYBIT_MAX_RATE_LIMIT_RETRIES:
             print(
                 f"[RETRY] Bybit rate limit for {symbol}. Attempt "
                 f"{attempt}/{BYBIT_MAX_RATE_LIMIT_RETRIES}; "
                 f"sleeping {delay_seconds:g}s."
             )
-            (sleeper or time.sleep)(delay_seconds)
+            (sleeper or service_aware_sleep)(delay_seconds)
         else:
             print(
                 f"[ERROR] Bybit rate limit persisted for {symbol} "
@@ -249,6 +214,8 @@ def fetch_klines(
     api_interval: str,
     start_ms: int,
     end_ms: int,
+    *,
+    strict_volume: bool = False,
 ) -> FetchResult:
     params = {
         "category": "linear",
@@ -276,15 +243,16 @@ def fetch_klines(
             f"{data.get('retCode')} {data.get('retMsg')}"
         )
 
-    result = data.get("result", {})
-    if not isinstance(result, dict) or not isinstance(result.get("list", []), list):
+    result = data.get("result")
+    if (not isinstance(result, dict) or not isinstance(result.get("list"), list)
+            or result.get("symbol", symbol) != symbol or result.get("category", "linear") != "linear"):
         return FetchResult.terminal_failure(
             f"Unexpected Bybit kline format for {symbol}."
         )
 
     rows = []
     for item in result.get("list", []):
-        if not isinstance(item, list) or len(item) < 6:
+        if not isinstance(item, list) or len(item) < (7 if strict_volume else 6):
             return FetchResult.terminal_failure(
                 f"Bad Bybit row for {symbol}: {item!r}"
             )

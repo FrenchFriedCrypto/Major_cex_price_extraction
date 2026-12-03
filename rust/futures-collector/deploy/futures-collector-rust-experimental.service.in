@@ -1,0 +1,33 @@
+# EXAMPLE ONLY: isolated Rust acceptance service, not a Python replacement.
+# Install/enable only after explicit operator review; never run concurrently
+# with the legacy/Python collectors using the same public API rate budget.
+[Unit]
+Description=Experimental Rust futures collector (isolated parity root)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/futures-collector-rust-experimental/data/.rust-replay-v1
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=@COLLECTOR_USER@
+StateDirectory=futures-collector-rust-experimental
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/futures-collector-rust/bin/futures-collector --config /etc/futures-collector-rust/config.toml --data-directory /var/lib/futures-collector-rust-experimental/data run-collector --experimental-live
+Restart=on-failure
+RestartSec=20
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=15min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/futures-collector-rust-experimental
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

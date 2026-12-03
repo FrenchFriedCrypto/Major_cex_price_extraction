@@ -5,6 +5,8 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from collector_markets import (DiscoveryError, Market, export_legacy_symbols, bitget_markets)
+
 from futures_common import (
     DEFAULT_START_DT,
     FetchResult,
@@ -93,41 +95,20 @@ _ORIGINAL_PROCESS_SYMBOL = process_symbol
 # Symbol discovery and listing metadata
 # =============================================================================
 
+def discover_markets(*, strict: bool = True) -> list[Market]:
+    return bitget_markets(
+        request_json(CONTRACTS_URL, params={"productType": "USDT-FUTURES"}),
+        strict=strict,
+    )
+
+
 def refresh_symbols() -> None:
-    data = request_json(CONTRACTS_URL, params={"productType": "USDT-FUTURES"})
-    if not isinstance(data, dict) or data.get("code") != "00000":
-        print(f"Bitget contract API error or unexpected response: {data}")
+    try:
+        markets = discover_markets(strict=False)
+    except DiscoveryError as exc:
+        print(exc)
         return
-
-    contracts = data.get("data", [])
-    if not isinstance(contracts, list):
-        print("Unexpected Bitget contract list format.")
-        return
-
-    symbols: list[str] = []
-    listing_times_ms: dict[str, object] = {}
-    for contract in contracts:
-        if not isinstance(contract, dict):
-            continue
-
-        symbol = contract.get("symbol")
-        status = str(contract.get("symbolStatus", "")).lower()
-        if not (
-            isinstance(symbol, str)
-            and symbol.endswith("USDT")
-            and contract.get("quoteCoin") == "USDT"
-            and contract.get("symbolType") == "perpetual"
-            and status in {"normal", "listed"}
-        ):
-            continue
-
-        symbols.append(symbol)
-        launch_time = contract.get("launchTime")
-        if str(launch_time or "").strip():
-            listing_times_ms[symbol] = launch_time
-
-    update_symbol_files(SYMBOLS_CSV, symbols)
-    update_symbol_listing_metadata(SYMBOLS_CSV, listing_times_ms)
+    export_legacy_symbols(markets, SYMBOLS_CSV, update_symbol_files, update_symbol_listing_metadata)
 
 
 # =============================================================================
@@ -236,6 +217,8 @@ def fetch_klines(
     api_interval: str,
     start_ms: int,
     end_ms: int,
+    *,
+    strict_volume: bool = False,
 ) -> FetchResult:
     request_start_ms, request_end_ms = normalize_bitget_window(
         api_interval,
@@ -268,7 +251,7 @@ def fetch_klines(
     if data.get("code") != "00000":
         return FetchResult.terminal_failure(f"Bitget API error for {symbol}: {data}")
 
-    klines = data.get("data", [])
+    klines = data.get("data")
     if not isinstance(klines, list):
         return FetchResult.terminal_failure(
             f"Unexpected Bitget kline format for {symbol}."
@@ -276,7 +259,7 @@ def fetch_klines(
 
     rows = []
     for item in klines:
-        if not isinstance(item, list) or len(item) < 6:
+        if not isinstance(item, list) or len(item) < (7 if strict_volume else 6):
             return FetchResult.terminal_failure(
                 f"Bad Bitget row for {symbol}: {item!r}"
             )

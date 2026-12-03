@@ -3,6 +3,7 @@ import email.utils
 import math
 import os
 import queue
+import random
 import threading
 import time
 import uuid
@@ -24,7 +25,11 @@ try:
         CrossProcessRollingRateLimiter,
         RateLimitReservation,
         exchange_from_url,
+        get_endpoint_rate_limiter,
         get_exchange_rate_limiter,
+        check_request_cancelled,
+        service_aware_sleep,
+        service_request_active,
     )
 except ImportError:
     from futures_rate_limit import (  # type: ignore
@@ -32,7 +37,11 @@ except ImportError:
         CrossProcessRollingRateLimiter,
         RateLimitReservation,
         exchange_from_url,
+        get_endpoint_rate_limiter,
         get_exchange_rate_limiter,
+        check_request_cancelled,
+        service_aware_sleep,
+        service_request_active,
     )
 
 
@@ -55,6 +64,25 @@ DATABASE_WRITE_QUEUE_SIZE = 32
 CANDLE_SETTLEMENT_DELAY_MS = 30_000
 _LOCAL_FILE_LOCKS_GUARD = threading.Lock()
 _LOCAL_FILE_LOCKS: dict[str, threading.Lock] = {}
+_HTTP_SESSION = threading.local()
+
+
+@contextmanager
+def pooled_http_session(session=None):
+    """Reuse one HTTP session in a network worker; never share it across threads."""
+    if getattr(_HTTP_SESSION, "session", None) is not None:
+        yield
+        return
+    if session is not None:
+        _HTTP_SESSION.session = session
+        try:
+            yield
+        finally:
+            del _HTTP_SESSION.session
+        return
+    with requests.Session() as owned_session:
+        with pooled_http_session(owned_session):
+            yield
 
 
 class RequestStatus(str, Enum):
@@ -453,7 +481,10 @@ def validate_raw_kline_rows(
         if len(row) < 6:
             raise KlineValidationError(f"bad row shape for {symbol} {interval}: {row!r}")
         try:
-            open_ms = int(float(row[0]))
+            raw_open = float(row[0])
+            if not raw_open.is_integer():
+                raise ValueError("timestamp must be an integer millisecond")
+            open_ms = int(raw_open)
         except (TypeError, ValueError, OverflowError) as exc:
             raise KlineValidationError(
                 f"bad open time for {symbol} {interval}: {row!r}"
@@ -563,6 +594,10 @@ def _request(
     data: object | None,
 ) -> requests.Response:
     method = method.upper()
+    session = getattr(_HTTP_SESSION, "session", None)
+    if session is not None:
+        return session.request(method, url, params=params, headers=headers,
+                               timeout=timeout, json=json_body, data=data)
     if method == "GET":
         return requests.get(url, params=params, headers=headers, timeout=timeout)
     if method == "POST":
@@ -592,7 +627,8 @@ def _retry_after_seconds(
     if value is None:
         return None
     try:
-        return max(float(str(value).strip()), 0.0)
+        seconds = float(str(value).strip())
+        return max(seconds, 0.0) if math.isfinite(seconds) else None
     except ValueError:
         pass
     try:
@@ -627,7 +663,7 @@ def request_json_result(
     if max_retries < 1:
         raise ValueError("max_retries must be at least 1")
 
-    sleeper = sleep_func or time.sleep
+    sleeper = sleep_func or service_aware_sleep
     wall_clock = wall_clock or time.time
     request_headers = HEADERS.copy()
     if headers:
@@ -636,24 +672,39 @@ def request_json_result(
     inferred_exchange = exchange_from_url(url)
     if rate_limiter is None and use_inferred_rate_limiter and inferred_exchange is not None:
         rate_limiter = get_exchange_rate_limiter(inferred_exchange)
+    endpoint_limiter = get_endpoint_rate_limiter(url) if use_inferred_rate_limiter else None
+
+    def retry_delay(attempt):
+        if getattr(_HTTP_SESSION, "session", None) is not None:
+            return min(60.0, retry_sleep_seconds * 2 ** (attempt - 1)) * random.uniform(0.8, 1.2)
+        return retry_sleep_seconds * attempt
 
     for attempt in range(1, max_retries + 1):
+        check_request_cancelled()
         reservation: RateLimitReservation | None = None
+        if endpoint_limiter is not None:
+            endpoint_limiter.acquire()
         if rate_limiter is not None:
             reservation = rate_limiter.acquire(rate_limit_weight)
         if before_attempt is not None:
             callback_value = before_attempt(attempt)
             if isinstance(callback_value, RateLimitReservation):
                 reservation = callback_value
+        check_request_cancelled()
 
         response = None
         try:
             response = _request(method, url, params, request_headers, timeout, json_body, data)
 
             if response.status_code == 403 and inferred_exchange == "bybit":
+                session = getattr(_HTTP_SESSION, "session", None)
+                if session is not None:
+                    session.close()
                 cooldown_seconds = _retry_after_seconds(response, wall_clock=wall_clock)
                 if cooldown_seconds is None:
                     cooldown_seconds = bybit_forbidden_cooldown_seconds
+                if service_request_active():
+                    cooldown_seconds = max(cooldown_seconds, bybit_forbidden_cooldown_seconds)
                 last_failure_reason = _response_error_reason(
                     url,
                     response,
@@ -666,7 +717,17 @@ def request_json_result(
                 continue
 
             if _is_retryable_status(response.status_code):
-                delay_seconds = retry_sleep_seconds * attempt
+                delay_seconds = retry_delay(attempt)
+                retry_after = _retry_after_seconds(response, wall_clock=wall_clock)
+                if retry_after is not None:
+                    delay_seconds = max(delay_seconds, retry_after)
+                if response.status_code in {418, 429} and (retry_after is not None or service_request_active()):
+                    cooldown = retry_after if retry_after is not None else delay_seconds
+                    limiter = rate_limiter or (reservation.limiter if reservation is not None else None)
+                    if limiter is not None:
+                        limiter.block_for(cooldown)
+                    if endpoint_limiter is not None:
+                        endpoint_limiter.block_for(cooldown)
                 last_failure_reason = _retryable_response_reason(url, response)
                 print_retry(last_failure_reason, attempt, delay_seconds, max_retries)
                 if attempt < max_retries:
@@ -689,7 +750,7 @@ def request_json_result(
                     status_code=error_response.status_code,
                 )
 
-            delay_seconds = retry_sleep_seconds * attempt
+            delay_seconds = retry_delay(attempt)
             last_failure_reason = f"Request error for {url}: {exc}"
             print_retry(last_failure_reason, attempt, delay_seconds, max_retries)
             if attempt < max_retries:
@@ -699,7 +760,7 @@ def request_json_result(
         try:
             payload = response.json()
         except ValueError as exc:
-            delay_seconds = retry_sleep_seconds * attempt
+            delay_seconds = retry_delay(attempt)
             last_failure_reason = f"Malformed JSON response from {url}: {exc}"
             print_retry(last_failure_reason, attempt, delay_seconds, max_retries)
             if attempt < max_retries:

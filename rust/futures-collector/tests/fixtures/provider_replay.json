@@ -1,0 +1,468 @@
+{
+  "description": "Synthetic native exchange response parity fixture: four exchanges, native 5m/4h, correction, partial and empty response",
+  "steps": [
+    {
+      "op": "discover",
+      "exchange": "bybit",
+      "now_ms": 1795996801000,
+      "pages": [
+        {
+          "retCode": 0,
+          "result": {
+            "category": "linear",
+            "nextPageCursor": "next",
+            "list": [
+              {
+                "symbol": "AAAUSDT",
+                "quoteCoin": "USDT",
+                "settleCoin": "USDT",
+                "status": "Trading",
+                "contractType": "LinearPerpetual",
+                "launchTime": "1795996800000",
+                "symbolId": 101
+              }
+            ]
+          }
+        },
+        {
+          "retCode": 0,
+          "result": {
+            "category": "linear",
+            "nextPageCursor": "",
+            "list": [
+              {
+                "symbol": "BBBUSDT",
+                "quoteCoin": "USDT",
+                "settleCoin": "USDT",
+                "status": "Trading",
+                "contractType": "LinearPerpetual",
+                "launchTime": "1795996800000"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "op": "discover",
+      "exchange": "mexc",
+      "now_ms": 1795996801000,
+      "pages": [
+        {
+          "success": true,
+          "data": [
+            {
+              "symbol": "AAA_USDT",
+              "quoteCoin": "USDT",
+              "settleCoin": "USDT",
+              "state": 0,
+              "createTime": 1795996800000
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "op": "discover",
+      "exchange": "bitget",
+      "now_ms": 1795996801000,
+      "pages": [
+        {
+          "code": "00000",
+          "data": [
+            {
+              "symbol": "AAAUSDT",
+              "quoteCoin": "USDT",
+              "symbolType": "perpetual",
+              "symbolStatus": "normal",
+              "launchTime": "1795996800000"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "op": "discover",
+      "exchange": "hyperliquid",
+      "now_ms": 1795996801000,
+      "pages": [
+        {
+          "universe": [
+            {
+              "name": "AAA",
+              "szDecimals": 3
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "op": "sync",
+      "now_ms": 1796012400000
+    },
+    {
+      "op": "plan",
+      "exchange": "bybit",
+      "now_ms": 1796012400000
+    },
+    {
+      "op": "candle",
+      "exchange": "bybit",
+      "symbol": "AAAUSDT",
+      "interval": "5m",
+      "start_ms": 1795996800000,
+      "end_ms": 1795997400000,
+      "now_ms": 1796012400000,
+      "kind": "repair",
+      "payload": {
+        "retCode": 0,
+        "result": {
+          "symbol": "AAAUSDT",
+          "category": "linear",
+          "list": [
+            [
+              "1795997100000",
+              "10",
+              "12",
+              "9",
+              "11",
+              "1.5",
+              "37.25"
+            ],
+            [
+              "1795996800000",
+              "10",
+              "12",
+              "9",
+              "11",
+              "1.5",
+              "37.25"
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "op": "candle",
+      "exchange": "bybit",
+      "symbol": "AAAUSDT",
+      "interval": "4h",
+      "start_ms": 1795996800000,
+      "end_ms": 1796011200000,
+      "now_ms": 1796012400000,
+      "kind": "repair",
+      "payload": {
+        "retCode": 0,
+        "result": {
+          "symbol": "AAAUSDT",
+          "category": "linear",
+          "list": [
+            [
+              "1795996800000",
+              "10",
+              "12",
+              "9",
+              "11",
+              "1.5",
+              "37.25"
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "op": "plan",
+      "exchange": "mexc",
+      "now_ms": 1796012400000
+    },
+    {
+      "op": "candle",
+      "exchange": "mexc",
+      "symbol": "AAA_USDT",
+      "interval": "5m",
+      "start_ms": 1795996800000,
+      "end_ms": 1795997400000,
+      "now_ms": 1796012400000,
+      "kind": "repair",
+      "payload": {
+        "success": true,
+        "data": {
+          "time": [
+            1795996800,
+            1795997100
+          ],
+          "open": [
+            10,
+            10
+          ],
+          "high": [
+            12,
+            12
+          ],
+          "low": [
+            9,
+            9
+          ],
+          "close": [
+            11,
+            11
+          ],
+          "vol": [
+            1.5,
+            1.5
+          ],
+          "amount": [
+            37.25,
+            37.25
+          ]
+        }
+      }
+    },
+    {
+      "op": "candle",
+      "exchange": "mexc",
+      "symbol": "AAA_USDT",
+      "interval": "4h",
+      "start_ms": 1795996800000,
+      "end_ms": 1796011200000,
+      "now_ms": 1796012400000,
+      "kind": "repair",
+      "payload": {
+        "success": true,
+        "data": {
+          "time": [
+            1795996800
+          ],
+          "open": [
+            10
+          ],
+          "high": [
+            12
+          ],
+          "low": [
+            9
+          ],
+          "close": [
+            11
+          ],
+          "vol": [
+            1.5
+          ],
+          "amount": [
+            37.25
+          ]
+        }
+      }
+    },
+    {
+      "op": "plan",
+      "exchange": "bitget",
+      "now_ms": 1796012400000
+    },
+    {
+      "op": "candle",
+      "exchange": "bitget",
+      "symbol": "AAAUSDT",
+      "interval": "5m",
+      "start_ms": 1795996800000,
+      "end_ms": 1795997400000,
+      "now_ms": 1796012400000,
+      "kind": "repair",
+      "payload": {
+        "code": "00000",
+        "data": [
+          [
+            "1795996800000",
+            "10",
+            "12",
+            "9",
+            "11",
+            "1.5",
+            "37.25"
+          ],
+          [
+            "1795997100000",
+            "10",
+            "12",
+            "9",
+            "11",
+            "1.5",
+            "37.25"
+          ]
+        ]
+      }
+    },
+    {
+      "op": "candle",
+      "exchange": "bitget",
+      "symbol": "AAAUSDT",
+      "interval": "4h",
+      "start_ms": 1795996800000,
+      "end_ms": 1796011200000,
+      "now_ms": 1796012400000,
+      "kind": "repair",
+      "payload": {
+        "code": "00000",
+        "data": [
+          [
+            "1795996800000",
+            "10",
+            "12",
+            "9",
+            "11",
+            "1.5",
+            "37.25"
+          ]
+        ]
+      }
+    },
+    {
+      "op": "plan",
+      "exchange": "hyperliquid",
+      "now_ms": 1796012400000
+    },
+    {
+      "op": "candle",
+      "exchange": "hyperliquid",
+      "symbol": "AAA",
+      "interval": "5m",
+      "start_ms": 1795996800000,
+      "end_ms": 1795997400000,
+      "now_ms": 1796012400000,
+      "kind": "repair",
+      "payload": [
+        {
+          "s": "AAA",
+          "i": "5m",
+          "t": 1795996800000,
+          "T": 1795997099999,
+          "o": "10",
+          "h": "12",
+          "l": "9",
+          "c": "11",
+          "v": "1.5"
+        },
+        {
+          "s": "AAA",
+          "i": "5m",
+          "t": 1795997100000,
+          "T": 1795997399999,
+          "o": "10",
+          "h": "12",
+          "l": "9",
+          "c": "11",
+          "v": "1.5"
+        }
+      ]
+    },
+    {
+      "op": "candle",
+      "exchange": "hyperliquid",
+      "symbol": "AAA",
+      "interval": "4h",
+      "start_ms": 1795996800000,
+      "end_ms": 1796011200000,
+      "now_ms": 1796012400000,
+      "kind": "repair",
+      "payload": [
+        {
+          "s": "AAA",
+          "i": "4h",
+          "t": 1795996800000,
+          "T": 1796011199999,
+          "o": "10",
+          "h": "12",
+          "l": "9",
+          "c": "11",
+          "v": "1.5"
+        }
+      ]
+    },
+    {
+      "op": "publish",
+      "now_ms": 1796012400000
+    },
+    {
+      "op": "candle",
+      "exchange": "bybit",
+      "symbol": "AAAUSDT",
+      "interval": "5m",
+      "start_ms": 1795996800000,
+      "end_ms": 1795997100000,
+      "now_ms": 1796012401000,
+      "kind": "revision",
+      "payload": {
+        "retCode": 0,
+        "result": {
+          "symbol": "AAAUSDT",
+          "category": "linear",
+          "list": [
+            [
+              "1795996800000",
+              "10",
+              "12",
+              "9",
+              "10.5",
+              "1.5",
+              "37.25"
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "op": "candle",
+      "exchange": "mexc",
+      "symbol": "AAA_USDT",
+      "interval": "5m",
+      "start_ms": 1795997400000,
+      "end_ms": 1795998000000,
+      "now_ms": 1796012402000,
+      "kind": "repair",
+      "payload": {
+        "success": true,
+        "data": {
+          "time": [
+            1795997400
+          ],
+          "open": [
+            10
+          ],
+          "high": [
+            12
+          ],
+          "low": [
+            9
+          ],
+          "close": [
+            11
+          ],
+          "vol": [
+            1.5
+          ],
+          "amount": [
+            37.25
+          ]
+        }
+      }
+    },
+    {
+      "op": "candle",
+      "exchange": "bitget",
+      "symbol": "AAAUSDT",
+      "interval": "5m",
+      "start_ms": 1795997400000,
+      "end_ms": 1795997700000,
+      "now_ms": 1796012403000,
+      "kind": "repair",
+      "payload": {
+        "code": "00000",
+        "data": []
+      }
+    },
+    {
+      "op": "publish",
+      "now_ms": 1796012404000
+    }
+  ]
+}

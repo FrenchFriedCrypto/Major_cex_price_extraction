@@ -1,45 +1,33 @@
-from usdt_common import request_json, update_symbol_files, update_symbol_listing_metadata
+import sys
+from pathlib import Path
 
+# Use the same discovery parsers and cross-process request budget as the price collectors.
+COLLECTOR_DIR = Path(__file__).resolve().parents[1] / "get_futures_data"
+if str(COLLECTOR_DIR) not in sys.path:
+    sys.path.insert(0, str(COLLECTOR_DIR))
+
+from futures_common import request_json
+from usdt_common import update_symbol_files, update_symbol_listing_metadata
+from collector_markets import DiscoveryError, bitget_markets
 
 HOST = "https://api.bitget.com"
 CONTRACTS_ENDPOINT = "/api/v2/mix/market/contracts"
-# Source: https://www.bitget.com/api-doc/contract/market/Get-All-Symbols-Contracts
 CONTRACTS_URL = HOST + CONTRACTS_ENDPOINT
 CSV_FILENAME = "bitget_symbols.csv"
 
 
 def get_symbols() -> None:
-    data = request_json(CONTRACTS_URL, params={"productType": "USDT-FUTURES"})
-    if not isinstance(data, dict) or data.get("code") != "00000":
-        print(f"Bitget API error or unexpected response: {data}")
+    try:
+        markets = bitget_markets(request_json(CONTRACTS_URL, params={"productType": "USDT-FUTURES"}), strict=False)
+    except DiscoveryError as exc:
+        print(exc)
         return
-
-    contracts = data.get("data", [])
-    if not isinstance(contracts, list):
-        print("Unexpected Bitget contract list format.")
-        return
-
-    symbols = []
-    listing_times_ms = {}
-    for contract in contracts:
-        if not isinstance(contract, dict):
-            continue
-        symbol = contract.get("symbol")
-        status = str(contract.get("symbolStatus", "")).lower()
-        if (
-            isinstance(symbol, str)
-            and symbol.endswith("USDT")
-            and contract.get("quoteCoin") == "USDT"
-            and contract.get("symbolType") == "perpetual"
-            and status in {"normal", "listed"}
-        ):
-            symbols.append(symbol)
-            launch_time = contract.get("launchTime")
-            if str(launch_time or "").strip():
-                listing_times_ms[symbol] = launch_time
-
+    symbols = [market.symbol for market in markets if not market.delisted]
     update_symbol_files(CSV_FILENAME, symbols)
-    update_symbol_listing_metadata(CSV_FILENAME, listing_times_ms)
+    update_symbol_listing_metadata(CSV_FILENAME, {
+        market.symbol: market.listing_ms for market in markets
+        if not market.delisted and market.listing_ms is not None
+    })
 
 
 if __name__ == "__main__":

@@ -1,64 +1,37 @@
-from usdt_common import request_json, update_symbol_files, update_symbol_listing_metadata
+import sys
+from pathlib import Path
 
+# Use the same discovery parsers and cross-process request budget as the price collectors.
+COLLECTOR_DIR = Path(__file__).resolve().parents[1] / "get_futures_data"
+if str(COLLECTOR_DIR) not in sys.path:
+    sys.path.insert(0, str(COLLECTOR_DIR))
+
+from futures_common import request_json
+from usdt_common import update_symbol_files, update_symbol_listing_metadata
+from collector_markets import DiscoveryError, bybit_markets, fetch_bybit_instruments
 
 HOST = "https://api.bybit.com"
 INSTRUMENTS_ENDPOINT = "/v5/market/instruments-info"
-# Source: https://bybit-exchange.github.io/docs/v5/market/instrument
 INSTRUMENTS_URL = HOST + INSTRUMENTS_ENDPOINT
 CSV_FILENAME = "bybit_symbols.csv"
 
 
 def fetch_instruments() -> list[dict]:
-    instruments: list[dict] = []
-    cursor = None
-
-    while True:
-        params = {"category": "linear", "status": "Trading", "limit": 1000}
-        if cursor:
-            params["cursor"] = cursor
-
-        data = request_json(INSTRUMENTS_URL, params=params)
-        if not isinstance(data, dict):
-            print("Unexpected Bybit response format.")
-            return instruments
-
-        if data.get("retCode") != 0:
-            print(f"Bybit API error: {data.get('retCode')} {data.get('retMsg')}")
-            return instruments
-
-        result = data.get("result", {})
-        if not isinstance(result, dict):
-            print("Unexpected Bybit result format.")
-            return instruments
-
-        page = result.get("list", [])
-        if isinstance(page, list):
-            instruments.extend(item for item in page if isinstance(item, dict))
-
-        cursor = result.get("nextPageCursor")
-        if not cursor:
-            return instruments
+    return fetch_bybit_instruments(request_json, INSTRUMENTS_URL)
 
 
 def get_symbols() -> None:
-    symbols = []
-    listing_times_ms = {}
-    for item in fetch_instruments():
-        symbol = item.get("symbol")
-        if (
-            isinstance(symbol, str)
-            and symbol.endswith("USDT")
-            and item.get("quoteCoin") == "USDT"
-            and item.get("settleCoin") == "USDT"
-            and item.get("status") == "Trading"
-        ):
-            symbols.append(symbol)
-            launch_time = item.get("launchTime")
-            if str(launch_time or "").strip():
-                listing_times_ms[symbol] = launch_time
-
+    try:
+        markets = bybit_markets(fetch_instruments())
+    except DiscoveryError as exc:
+        print(exc)
+        return
+    symbols = [market.symbol for market in markets if not market.delisted]
     update_symbol_files(CSV_FILENAME, symbols)
-    update_symbol_listing_metadata(CSV_FILENAME, listing_times_ms)
+    update_symbol_listing_metadata(CSV_FILENAME, {
+        market.symbol: market.listing_ms for market in markets
+        if not market.delisted and market.listing_ms is not None
+    })
 
 
 if __name__ == "__main__":

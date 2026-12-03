@@ -5,12 +5,13 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
+from collector_markets import (DiscoveryError, Market, export_legacy_symbols, mexc_markets)
+
 from futures_common import (
     DEFAULT_START_DT,
     FetchResult,
     RequestStatus,
     aligned_full_history_start_dt,
-    coerce_epoch_ms,
     dt_to_ms,
     exchange_dataset_lock_path,
     fetch_result_from_request_failure,
@@ -78,40 +79,17 @@ _ORIGINAL_PROCESS_SYMBOL = process_symbol
 # Symbol discovery and listing metadata
 # =============================================================================
 
+def discover_markets(*, strict: bool = True) -> list[Market]:
+    return mexc_markets(request_json(CONTRACT_DETAIL_URL), strict=strict)
+
+
 def refresh_symbols() -> None:
-    data = request_json(CONTRACT_DETAIL_URL)
-    if not isinstance(data, dict) or data.get("success") is not True:
-        print(f"MEXC contract API error or unexpected response: {data}")
+    try:
+        markets = discover_markets(strict=False)
+    except DiscoveryError as exc:
+        print(exc)
         return
-
-    contracts = data.get("data", [])
-    if not isinstance(contracts, list):
-        print("Unexpected MEXC contract list format.")
-        return
-
-    symbols: list[str] = []
-    listing_times_ms: dict[str, int] = {}
-    for contract in contracts:
-        if not isinstance(contract, dict):
-            continue
-
-        symbol = contract.get("symbol")
-        if not (
-            isinstance(symbol, str)
-            and symbol.endswith("_USDT")
-            and contract.get("quoteCoin") == "USDT"
-            and contract.get("settleCoin") == "USDT"
-            and contract.get("state") == 0
-        ):
-            continue
-
-        symbols.append(symbol)
-        create_time_ms = coerce_epoch_ms(contract.get("createTime"))
-        if create_time_ms is not None:
-            listing_times_ms[symbol] = create_time_ms
-
-    update_symbol_files(SYMBOLS_CSV, symbols)
-    update_symbol_listing_metadata(SYMBOLS_CSV, listing_times_ms)
+    export_legacy_symbols(markets, SYMBOLS_CSV, update_symbol_files, update_symbol_listing_metadata)
 
 
 # =============================================================================
@@ -123,6 +101,8 @@ def fetch_klines(
     api_interval: str,
     start_ms: int,
     end_ms: int,
+    *,
+    strict_volume: bool = False,
 ) -> FetchResult:
     params = {
         "interval": api_interval,
@@ -148,18 +128,18 @@ def fetch_klines(
     if data.get("success") is not True:
         return FetchResult.terminal_failure(f"MEXC API error for {symbol}: {data}")
 
-    payload = data.get("data", {})
+    payload = data.get("data")
     if not isinstance(payload, dict):
         return FetchResult.terminal_failure(
             f"Unexpected MEXC kline format for {symbol}."
         )
 
-    times = payload.get("time", [])
-    opens = payload.get("open", [])
-    closes = payload.get("close", [])
-    highs = payload.get("high", [])
-    lows = payload.get("low", [])
-    volumes = payload.get("vol", [])
+    times = payload.get("time")
+    opens = payload.get("open")
+    closes = payload.get("close")
+    highs = payload.get("high")
+    lows = payload.get("low")
+    volumes = payload.get("vol")
     amounts = payload.get("amount", [])
 
     required_arrays = (times, opens, closes, highs, lows, volumes)
@@ -171,7 +151,8 @@ def fetch_klines(
         return FetchResult.terminal_failure(
             f"Mismatched MEXC kline arrays for {symbol}."
         )
-    if amounts and not isinstance(amounts, list):
+    if (not isinstance(amounts, list) or (amounts and len(amounts) != len(times))
+            or (strict_volume and len(amounts) != len(times))):
         return FetchResult.terminal_failure(
             f"Malformed MEXC amount array for {symbol}."
         )
@@ -180,8 +161,11 @@ def fetch_klines(
     for index in range(len(times)):
         quote_volume = amounts[index] if index < len(amounts) else volumes[index]
         try:
-            open_ms = int(times[index]) * 1000
-        except (TypeError, ValueError):
+            stamp = float(times[index])
+            if not stamp.is_integer():
+                raise ValueError("non-integer seconds timestamp")
+            open_ms = int(stamp) * 1000
+        except (TypeError, ValueError, OverflowError):
             return FetchResult.terminal_failure(
                 f"Bad MEXC kline timestamp for {symbol}: {times[index]!r}"
             )

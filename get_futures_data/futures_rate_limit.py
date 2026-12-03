@@ -6,6 +6,7 @@ import os
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -44,6 +45,39 @@ def hyperliquid_candle_weight(returned_items: int) -> int:
 
 Clock = Callable[[], float]
 Sleeper = Callable[[float], None]
+_CANCELLATION = threading.local()
+
+
+class RequestCancelled(RuntimeError):
+    """A collector worker was asked to stop before completing an HTTP request."""
+
+
+@contextmanager
+def cancellable_rate_waits(stop_event):
+    previous = getattr(_CANCELLATION, "event", None)
+    _CANCELLATION.event = stop_event
+    try:
+        yield
+    finally:
+        _CANCELLATION.event = previous
+
+
+def check_request_cancelled():
+    event = getattr(_CANCELLATION, "event", None)
+    if event is not None and event.is_set():
+        raise RequestCancelled("collector shutdown")
+
+
+def service_request_active():
+    return getattr(_CANCELLATION, "event", None) is not None
+
+
+def service_aware_sleep(seconds):
+    event = getattr(_CANCELLATION, "event", None)
+    if event is None:
+        time.sleep(seconds)
+    elif event.wait(max(0, seconds)):
+        raise RequestCancelled("collector shutdown")
 
 
 class _InterProcessFileLock:
@@ -250,7 +284,9 @@ class CrossProcessRollingRateLimiter:
             stored_window = float(value.get("window_seconds"))
         except (TypeError, ValueError):
             return {"events": [], "blocked_until": 0.0}
-        if stored_capacity != self.capacity or stored_window != self.window_seconds:
+        # A lower service-specific cap must not reset the shared request
+        # history/cooldown while a legacy process uses the original cap.
+        if stored_capacity < 1 or stored_window != self.window_seconds:
             return {"events": [], "blocked_until": 0.0}
         return value
 
@@ -319,18 +355,37 @@ class HyperliquidWeightedRateLimiter(CrossProcessRollingRateLimiter):
 
 _LIMITERS: dict[str, CrossProcessRollingRateLimiter] = {}
 _LIMITERS_LOCK = threading.Lock()
+_MAX_EXCHANGE_BUDGETS = {
+    "bitget": BITGET_REQUESTS_PER_SECOND,
+    "bybit": BYBIT_REQUESTS_PER_SECOND,
+    "mexc": MEXC_REQUESTS_PER_SECOND,
+    "hyperliquid": HYPERLIQUID_WEIGHT_PER_MINUTE,
+}
+_EXCHANGE_BUDGETS = dict(_MAX_EXCHANGE_BUDGETS)
+
+
+def configure_exchange_rate_limits(budgets):
+    """Apply a conservative service cap, retaining the shared IP-state path."""
+    if set(budgets) - set(_MAX_EXCHANGE_BUDGETS):
+        raise ValueError("unknown exchange rate budget")
+    selected = {**_MAX_EXCHANGE_BUDGETS, **budgets}
+    for exchange, value in selected.items():
+        minimum = HYPERLIQUID_CANDLE_RESERVED_WEIGHT if exchange == "hyperliquid" else 1
+        if type(value) is not int or not minimum <= value <= _MAX_EXCHANGE_BUDGETS[exchange]:
+            raise ValueError(f"unsafe configured rate budget for {exchange}")
+    with _LIMITERS_LOCK:
+        _EXCHANGE_BUDGETS.update(selected)
+        for exchange in selected:
+            cached = _LIMITERS.get(exchange)
+            if cached is not None and cached.capacity != selected[exchange]:
+                del _LIMITERS[exchange]
 
 
 def get_exchange_rate_limiter(exchange: str) -> CrossProcessRollingRateLimiter:
     exchange = exchange.lower()
-    settings = {
-        "bitget": (BITGET_REQUESTS_PER_SECOND, FIXED_RATE_WINDOW_SECONDS),
-        "bybit": (BYBIT_REQUESTS_PER_SECOND, FIXED_RATE_WINDOW_SECONDS),
-        "mexc": (MEXC_REQUESTS_PER_SECOND, FIXED_RATE_WINDOW_SECONDS),
-        "hyperliquid": (HYPERLIQUID_WEIGHT_PER_MINUTE, HYPERLIQUID_WINDOW_SECONDS),
-    }
     try:
-        capacity, window_seconds = settings[exchange]
+        capacity = _EXCHANGE_BUDGETS[exchange]
+        window_seconds = HYPERLIQUID_WINDOW_SECONDS if exchange == "hyperliquid" else FIXED_RATE_WINDOW_SECONDS
     except KeyError as exc:
         raise ValueError(f"no shared rate limit is configured for {exchange!r}") from exc
 
@@ -341,9 +396,24 @@ def get_exchange_rate_limiter(exchange: str) -> CrossProcessRollingRateLimiter:
                 RATE_LIMIT_STATE_DIR / f"{exchange}.json",
                 capacity,
                 window_seconds,
+                sleeper=service_aware_sleep,
             )
             _LIMITERS[exchange] = limiter
         return limiter
+
+
+def get_endpoint_rate_limiter(url: str) -> CrossProcessRollingRateLimiter | None:
+    """Additional documented endpoint ceiling, shared across futures processes."""
+    if url.split("?", 1)[0].rstrip("/") != "https://contract.mexc.com/api/v1/contract/detail":
+        return None
+    with _LIMITERS_LOCK:
+        key = "mexc_contract_detail"
+        if key not in _LIMITERS:
+            _LIMITERS[key] = CrossProcessRollingRateLimiter(
+                RATE_LIMIT_STATE_DIR / f"{key}.json", 1, 5.0,
+                sleeper=service_aware_sleep,
+            )
+        return _LIMITERS[key]
 
 
 def exchange_from_url(url: str) -> str | None:
