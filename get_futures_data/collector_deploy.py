@@ -12,24 +12,55 @@ from collector_health import collector_status
 from collector_state import Registry
 
 
-def preflight(config, *, verify_snapshot=False):
+def preflight(config, *, verify_snapshot=False, standalone=False):
     """Refuse production startup on an empty, partial, or unactivated stage.
 
     On ordinary restarts the committed catalog may legitimately be ahead of
     the published pointer after a crash. The service's recovery verifies the
     files and repairs that pointer, so do not block recovery here. For a new
     deployment/transfer, verify_snapshot requires the pointer and all hashes.
+    Explicit standalone operation permits a clean root or a non-migrated
+    collector catalog, but does not accept incomplete historical migrations.
     """
-    if not config.state_path.is_file():
-        raise ValueError("No collector catalog; deploy the activated migration first")
-    free = shutil.disk_usage(config.data_directory).free // (1024 ** 2)
+    if standalone and verify_snapshot:
+        raise ValueError("Standalone startup cannot certify a migrated snapshot")
+    root = config.data_directory
+    has_catalog = config.state_path.is_file()
+    if not has_catalog:
+        if not standalone:
+            raise ValueError("No collector catalog; deploy the activated migration first")
+        if root.exists() and (not root.is_dir() or any(root.iterdir())):
+            raise ValueError("Nonempty collector directory has no catalog; inspect or restore it before startup")
+    # A new standalone root does not exist yet; measure its existing ancestor.
+    disk_root = root
+    while not disk_root.exists():
+        if disk_root == disk_root.parent:
+            raise ValueError(f"No existing parent directory for collector root: {root}")
+        disk_root = disk_root.parent
+    if not disk_root.is_dir():
+        raise ValueError(f"Collector root has a non-directory parent: {disk_root}")
+    free = shutil.disk_usage(disk_root).free // (1024 ** 2)
     if free < config.min_free_mib:
         raise ValueError(f"Only {free} MiB free; configured reserve is {config.min_free_mib} MiB")
+    if not has_catalog:
+        return {"state": "ready", "mode": "standalone", "data_directory": str(root),
+                "snapshot_id": None, "free_disk_mib": free, "minimum_free_mib": config.min_free_mib}
     with Registry(config.state_path, read_only=True) as registry:
         registry.db.execute("BEGIN")
         if registry.db.execute("PRAGMA user_version").fetchone()[0] < 4:
             raise ValueError("An activated schema-v4 migration is required")
         state = registry.db.execute("SELECT * FROM migration_state WHERE singleton=1").fetchone()
+        if standalone and state is None:
+            if any(registry.db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+                   for table in ("migration_datasets", "migration_partitions")):
+                raise ValueError("Incomplete migration records; inspect the collector catalog before startup")
+            publisher = ArchivePublisher(config, registry)
+            status = publisher.status()
+            if not status["snapshot_id"] and publisher.manifest_path.exists():
+                raise ValueError("Published manifest exists without a committed catalog snapshot")
+            return {"state": "ready", "mode": "standalone", "data_directory": str(root),
+                    "snapshot_id": status["snapshot_id"], "free_disk_mib": free,
+                    "minimum_free_mib": config.min_free_mib}
         if (state is None or state["status"] != "activated" or not state["complete_selection"]
                 or state["verified_ms"] is None or not state["baseline_snapshot_id"]):
             raise ValueError("Complete and independently verify/activate the migration before production startup")
@@ -104,6 +135,7 @@ def main(argv=None):
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("collector.toml"))
     parser.add_argument("--data-directory", type=Path)
     parser.add_argument("--verify-snapshot", action="store_true", help="hash all committed files during preflight")
+    parser.add_argument("--standalone", action="store_true", help="allow a clean or non-migrated collector during preflight")
     parser.add_argument("--discovery-max-hours", type=float, default=26)
     parser.add_argument("--publication-max-hours", type=float, default=26)
     parser.add_argument("--live-5m-max-seconds", type=float, default=900)
@@ -113,13 +145,15 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, help="new JSONL file for soak evidence")
     parser.add_argument("command", choices=("preflight", "sample", "soak"))
     args = parser.parse_args(argv)
+    if args.standalone and (args.command != "preflight" or args.verify_snapshot):
+        parser.error("--standalone is only for preflight without --verify-snapshot")
     thresholds = {name: getattr(args, name) for name in
                   ("discovery_max_hours", "publication_max_hours", "live_5m_max_seconds", "live_4h_max_seconds")}
     if any(not 0 < v < float("inf") for v in (*thresholds.values(), args.duration_hours, args.sample_seconds)):
         parser.error("thresholds and durations must be positive finite numbers")
     config = load_config(args.config, data_directory=args.data_directory)
     if args.command == "preflight":
-        result = preflight(config, verify_snapshot=args.verify_snapshot)
+        result = preflight(config, verify_snapshot=args.verify_snapshot, standalone=args.standalone)
         print(json.dumps(result, indent=2))
         return 0
     if args.command == "sample":

@@ -175,6 +175,22 @@ does not automatically restart the collector after a crash or VM reboot; use
 systemd for unattended production supervision. The status command reports the
 pane, not collector health; use `collector-status` and `sample` below for that.
 
+If intentionally starting collection from scratch rather than transferring the
+historical migration, use the explicit standalone mode:
+
+```bash
+/usr/bin/python3 deploy/run_tmux.py start --standalone
+```
+
+Use the same flag for subsequent restarts of a standalone collector. This mode
+accepts an absent/empty configured data root or an existing standalone catalog;
+it does not overwrite orphaned files or allow an incomplete migration. It will
+backfill according to `collector.toml`, not import the existing historical
+baseline. Do not initialize the intended migration destination if you still
+plan to transfer the baseline there. The normal migration preflight and systemd
+startup remain unchanged; `sample` still expects an activated migration for
+production acceptance.
+
 From a separate shell as the SSH user (set `PY`, `APP`, `CFG`, `STATE` and the
 rate-limit environment as above):
 

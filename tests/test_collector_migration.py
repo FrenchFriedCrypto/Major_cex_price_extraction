@@ -1,6 +1,7 @@
 """Isolated historical conversion, exact-value validation and activation tests."""
 
 from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timezone, timedelta
 from io import StringIO
 import csv
@@ -170,9 +171,13 @@ class MigrationTests(unittest.TestCase):
         self.run_migration("stage")
         with self.assertRaises(ValueError):
             preflight(self.cfg())
+        with self.assertRaises(ValueError):
+            preflight(self.cfg(), standalone=True)
         self.run_migration("verify")
         with self.assertRaises(ValueError):
             preflight(self.cfg())
+        with self.assertRaises(ValueError):
+            preflight(self.cfg(), standalone=True)
         self.run_migration("activate")
         ready = preflight(self.cfg(),verify_snapshot=True)
         self.assertEqual(ready["state"],"ready")
@@ -188,6 +193,41 @@ class MigrationTests(unittest.TestCase):
         with Registry(self.cfg().state_path) as reg:
             ArchivePublisher(self.cfg(),reg).recover(verify_all=True)
         self.assertTrue(preflight(self.cfg(),verify_snapshot=True)["manifest_current"])
+
+    def test_standalone_startup_accepts_clean_root_and_restart_only(self):
+        config = self.cfg()
+        self.assertFalse(config.data_directory.exists())
+        with self.assertRaises(ValueError):
+            preflight(config)
+        ready = preflight(config, standalone=True)
+        self.assertEqual(ready["mode"], "standalone")
+        self.assertIsNone(ready["snapshot_id"])
+        self.assertFalse(config.data_directory.exists())
+        with self.assertRaisesRegex(ValueError, "configured reserve"):
+            preflight(replace(config, min_free_mib=10**12), standalone=True)
+        with self.assertRaises(ValueError):
+            preflight(config, standalone=True, verify_snapshot=True)
+        config.data_directory.mkdir()
+        self.assertEqual(preflight(config, standalone=True)["state"], "ready")
+        orphan = config.data_directory / "orphan.parquet"
+        orphan.touch()
+        with self.assertRaisesRegex(ValueError, "Nonempty collector directory"):
+            preflight(config, standalone=True)
+        orphan.unlink()
+        with Registry(config.state_path):
+            pass
+        self.assertEqual(preflight(config, standalone=True)["state"], "ready")
+        with self.assertRaises(ValueError):
+            preflight(config)
+        manifest = config.data_directory / "metadata/published_manifest.json"
+        manifest.write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Published manifest exists"):
+            preflight(config, standalone=True)
+        manifest.unlink()
+        with Registry(config.state_path) as registry:
+            registry.db.execute("INSERT INTO migration_datasets VALUES ('bybit','5m','{}')")
+        with self.assertRaisesRegex(ValueError, "Incomplete migration records"):
+            preflight(config, standalone=True)
 
     def test_acceptance_monitor_flags_live_lag_not_historical_backfill(self):
         status = {"now_ms": 1000, "free_disk_mib": self.cfg().min_free_mib,

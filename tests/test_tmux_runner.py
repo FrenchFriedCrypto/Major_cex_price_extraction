@@ -76,6 +76,17 @@ class TmuxRunnerTests(unittest.TestCase):
         self.assertEqual(runner.main(["start"]), 1)
         self.assertFalse(any(args[-1] == "run-collector" for args, _ in self.calls))
 
+    def test_standalone_is_explicit_and_still_requires_preflight(self):
+        self.preflight_status = 1
+        self.assertEqual(runner.main(["start", "--standalone"]), 1)
+        self.assertFalse(any(args[-1] == "run-collector" for args, _ in self.calls))
+        self.preflight_status = 0
+        self.assertEqual(runner.main(["start", "--standalone"]), 0)
+        preflights = [args for args, _ in self.calls if args[-1] == "preflight"]
+        self.assertTrue(all("--standalone" in args for args in preflights))
+        launch = next(args for args, _ in self.calls if args[-1] == "run-collector")
+        self.assertNotIn("--standalone", launch)
+
     def test_immediate_exit_reports_failure(self):
         self.exit_on_start = True
         self.assertEqual(runner.main(["start"]), 1)

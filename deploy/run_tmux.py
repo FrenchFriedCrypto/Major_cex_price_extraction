@@ -38,7 +38,7 @@ def check_other_launchers():
         raise RuntimeError("Stop the legacy collector sessions first: " + ", ".join(legacy))
 
 
-def start():
+def start(*, standalone=False):
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         raise RuntimeError("Run as the existing non-root collector/SSH user, not with sudo.")
     if session_exists():
@@ -57,8 +57,10 @@ def start():
     # Match the systemd service's production deployment guard and rate state.
     env = {"PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1",
            "FUTURES_RATE_LIMIT_STATE_DIR": str(REPO / ".futures_rate_limits")}
-    subprocess.run([str(python), "-B", str(app / "collector_deploy.py"),
-                    "--config", str(config), "preflight"], check=True, cwd=REPO,
+    preflight = [str(python), "-B", str(app / "collector_deploy.py"), "--config", str(config)]
+    if standalone:
+        preflight.append("--standalone")
+    subprocess.run([*preflight, "preflight"], check=True, cwd=REPO,
                    env={**os.environ, **env})
     options = [item for key, value in env.items() for item in ("-e", f"{key}={value}")]
     # An existing tmux server may have a different umask. Set it in the pane,
@@ -76,12 +78,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", nargs="?", default="start",
                         choices=("start", "status", "attach", "logs", "stop"))
+    parser.add_argument("--standalone", action="store_true",
+                        help="start a clean or previously non-migrated collector without a historical baseline")
     args = parser.parse_args(argv)
+    if args.standalone and args.action != "start":
+        parser.error("--standalone is only valid with start")
     if not shutil.which("tmux"):
         parser.exit(1, "tmux is required (sudo apt install tmux).\n")
     try:
         if args.action == "start":
-            start()
+            start(standalone=args.standalone)
         elif not session_exists():
             print(f"Session {SESSION} is not running.")
             return 1 if args.action in {"attach", "logs"} else 0
