@@ -40,6 +40,8 @@ background_worker_limit = 3
 retry_base_seconds = 5
 retry_max_seconds = 3600
 empty_retry_seconds = 1800
+# Empty backfill/repair windows older than 24h remain pending, but may back off for a day.
+historical_empty_retry_max_seconds = 86400
 terminal_retry_seconds = 300
 revision_candles = 12
 revision_cadence_seconds = 14400

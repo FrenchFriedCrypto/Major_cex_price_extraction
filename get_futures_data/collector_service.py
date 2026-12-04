@@ -88,8 +88,8 @@ class ContinuousCollector:
         self._monthly_guard_checked_at = None
         self._monthly_guard_value = True
 
-    def _failure(self, job, failure, message, now):
-        self.planner.record_failure(job, now, failure, message)
+    def _failure(self, job, failure, message, now, *, returned_opens=None):
+        self.planner.record_failure(job, now, failure, message, returned_opens=returned_opens)
         LOG.warning("candle_job_failed exchange=%s symbol=%s interval=%s kind=%s "
                     "start=%s end=%s result=%s error=%s",
                     job.exchange, job.symbol, job.interval, job.kind, job.start_ms, job.end_ms,
@@ -116,17 +116,20 @@ class ContinuousCollector:
                 end_ms=job.end_ms, require_full_window=True,
             )
         except (KlineValidationError, TypeError, OverflowError) as exc:
-            # A valid but incomplete response is a signal to try smaller
-            # windows later. NEVER commit its partial rows.
+            # A valid but incomplete response is a scheduling hint, not
+            # verified coverage. NEVER commit its partial rows.
+            returned_opens = None
             try:
                 validate_raw_kline_rows(
                     result.rows, symbol=job.symbol, interval=job.interval,
                     start_ms=job.start_ms, end_ms=job.end_ms, require_full_window=False,
                 )
                 failure = "partial"
+                if job.kind in {"backfill", "repair"}:
+                    returned_opens = tuple(int(float(row[0])) for row in result.rows)
             except (KlineValidationError, TypeError, ValueError, OverflowError):
                 failure = "invalid"
-            self._failure(job, failure, str(exc), now)
+            self._failure(job, failure, str(exc), now, returned_opens=returned_opens)
             return False
         # SQLite errors or planner callback errors are fatal writer failures,
         # not retriable provider errors. The transaction rolls back as a unit.

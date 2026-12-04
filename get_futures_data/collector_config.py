@@ -80,6 +80,7 @@ class SchedulingConfig:
     retry_base_seconds: int
     retry_max_seconds: int
     empty_retry_seconds: int
+    historical_empty_retry_max_seconds: int
     terminal_retry_seconds: int
     revision_candles: int
     revision_cadence_seconds: int
@@ -149,7 +150,7 @@ def load_config(path: Path, *, data_directory: Path | None = None) -> CollectorC
         "poll_milliseconds", "live_window_candles", "four_hour_stagger_seconds",
         "four_hour_overdue_seconds", "five_minute_priority_burst",
         "background_worker_limit", "retry_base_seconds", "retry_max_seconds",
-        "empty_retry_seconds", "terminal_retry_seconds", "revision_candles",
+        "empty_retry_seconds", "historical_empty_retry_max_seconds", "terminal_retry_seconds", "revision_candles",
         "revision_cadence_seconds", "repair_enabled", "backfill_enabled",
         "revision_enabled", "month_end_grace_seconds", "audit_enabled",
         "audit_cadence_seconds", "audit_partitions_per_job", "audit_series_per_job",
@@ -193,6 +194,8 @@ def load_config(path: Path, *, data_directory: Path | None = None) -> CollectorC
         _integer(schedule.get("background_worker_limit", 3), "background_worker_limit", 1, 15),
         retry_base, retry_max,
         _integer(schedule.get("empty_retry_seconds", 1800), "empty_retry_seconds", retry_base, retry_max),
+        _integer(schedule.get("historical_empty_retry_max_seconds", 86400),
+                 "historical_empty_retry_max_seconds", retry_max, 604800),
         _integer(schedule.get("terminal_retry_seconds", 300), "terminal_retry_seconds", retry_base, retry_max),
         _integer(schedule.get("revision_candles", 12), "revision_candles", 1, 500),
         _integer(schedule.get("revision_cadence_seconds", 14400), "revision_cadence_seconds", 60, 604800),

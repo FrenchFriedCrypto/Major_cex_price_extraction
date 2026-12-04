@@ -48,6 +48,7 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.settlement_delay_seconds, 30)
             self.assertEqual(config.scheduling.workers["bitget"], 2)
             self.assertEqual(config.scheduling.rate_budgets["bitget"], 4)
+            self.assertEqual(config.scheduling.historical_empty_retry_max_seconds, 86400)
             self.assertFalse(root.exists())
             self.assertEqual(main(["--data-directory", str(root), "status"]), 0)
             self.assertFalse(root.exists())
@@ -69,6 +70,14 @@ class ConfigTests(unittest.TestCase):
             config = load_config(path)
             self.assertEqual(config.scheduling.workers["bitget"], 2)
             self.assertEqual(config.scheduling.rate_budgets["bitget"], 4)
+
+    def test_historical_empty_retry_ceiling_cannot_be_below_normal_ceiling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bad.toml"
+            path.write_text('[storage]\ndata_directory="data"\n[scheduling]\n'
+                            'historical_empty_retry_max_seconds=3599\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "historical_empty_retry_max_seconds"):
+                load_config(path)
 
 
 class DiscoveryTests(unittest.TestCase):

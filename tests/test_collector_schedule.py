@@ -23,7 +23,7 @@ from collector_config import load_config
 from collector_health import collector_status
 from collector_markets import Market, hyperliquid_markets, DiscoveryError
 from collector_maintenance import ArchiveMaintenance, enqueue_snapshot_request, read_snapshot_response
-from collector_schedule import CandleJob, SeriesPlanner, documented_history_floor, retreat
+from collector_schedule import CandleJob, SeriesPlanner, documented_history_floor, response_spans, retreat
 from collector_service import ContinuousCollector, ExchangeWorkerPool
 from collector_state import Registry
 from collector_storage import HotStore
@@ -102,6 +102,14 @@ class SchedulingTests(unittest.TestCase):
     def state(self, market_id, interval="5m"):
         return dict(self.registry.db.execute("SELECT * FROM candle_series WHERE market_id=? AND interval=?",
                                              (market_id, interval)).fetchone())
+
+    def test_partial_response_spans_follow_calendar_candle_boundaries(self):
+        jan, feb, mar, apr, may = [int(datetime(2024, month, 1, tzinfo=timezone.utc).timestamp() * 1000)
+                                  for month in range(1, 6)]
+        self.assertEqual(response_spans("1M", jan, may, [apr, jan, mar, jan]),
+                         [(jan, feb, True), (feb, mar, False), (mar, may, True)])
+        with self.assertRaisesRegex(ValueError, "outside the requested candle grid"):
+            response_spans("1M", jan, may, [feb + 1000])
 
     def test_settlement_and_native_four_hour_stagger(self):
         self.config = replace(self.config, intervals=("5m", "4h"),
@@ -203,6 +211,151 @@ class SchedulingTests(unittest.TestCase):
         self.assertEqual(smaller.end_ms - smaller.start_ms, STEP)
         self.assertTrue(svc.complete(smaller, success(smaller), self.now))
         self.assertEqual(svc.planner.gaps(mid, "5m")[0].start_ms, BASE + 2 * STEP)
+
+    def test_partial_repair_retries_exact_observed_runs_before_missing_ranges(self):
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE)])["AAA"]
+        self.seed(mid, "AAA", BASE, BASE + STEP)
+        self.seed(mid, "AAA", BASE + 11 * STEP, BASE + 12 * STEP)
+        self.now = BASE + 12 * STEP + DELAY
+        svc = self.service()
+        svc.planner.batch_limit = lambda *_: 10
+        svc.planner.sync(self.now)
+        job = svc.planner.next_background("bybit", self.now)
+        self.assertEqual((job.start_ms, job.end_ms), (BASE + STEP, BASE + 11 * STEP))
+        rows = [candle(BASE + i * STEP) for i in (10, 9, 8, 7, 6, 4, 3, 3)]
+        self.assertFalse(svc.complete(job, FetchResult.success(rows), self.now))
+        store = HotStore(self.registry)
+        self.assertEqual(store.coverage(mid, "5m"), [(BASE, BASE + STEP),
+                                                     (BASE + 11 * STEP, BASE + 12 * STEP)])
+        self.assertEqual(self.registry.db.execute("SELECT COUNT(*) FROM hot_candles").fetchone()[0], 2)
+        gaps = svc.planner.gaps(mid, "5m")
+        self.assertEqual([(g.start_ms, g.end_ms, g.failure_kind, g.batch_limit) for g in gaps],
+                         [(BASE + STEP, BASE + 3 * STEP, "empty", 2),
+                          (BASE + 3 * STEP, BASE + 5 * STEP, "partial", 2),
+                          (BASE + 5 * STEP, BASE + 6 * STEP, "empty", 1),
+                          (BASE + 6 * STEP, BASE + 11 * STEP, "partial", 5)])
+        retry_at = self.now + self.config.scheduling.retry_base_seconds * 1000
+        self.assertIsNone(svc.planner.next_background("bybit", retry_at - 1))
+        expected = {(BASE + 3 * STEP, BASE + 5 * STEP), (BASE + 6 * STEP, BASE + 11 * STEP)}
+        for _ in range(2):
+            retry = svc.planner.next_background("bybit", retry_at)
+            expected.remove((retry.start_ms, retry.end_ms))
+            self.assertTrue(svc.complete(retry, success(retry), retry_at))
+        self.assertFalse(expected)
+        self.assertIsNone(svc.planner.next_background("bybit", retry_at))
+        self.assertEqual(store.coverage(mid, "5m"), [(BASE, BASE + STEP),
+                                                     (BASE + 3 * STEP, BASE + 5 * STEP),
+                                                     (BASE + 6 * STEP, BASE + 12 * STEP)])
+        self.assertEqual([(g.start_ms, g.end_ms, g.status) for g in svc.planner.gaps(mid, "5m")],
+                         [(BASE + STEP, BASE + 3 * STEP, "pending"),
+                          (BASE + 5 * STEP, BASE + 6 * STEP, "pending")])
+        self.assertEqual(self.registry.db.execute("SELECT COUNT(*) FROM hot_candles").fetchone()[0], 9)
+
+    def test_partial_backfill_uses_exact_available_suffix_and_defers_absent_prefix(self):
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE)])["AAA"]
+        self.seed(mid, "AAA", BASE + 4 * STEP, BASE + 5 * STEP)
+        self.now = BASE + 5 * STEP + DELAY
+        svc = self.service()
+        svc.planner.batch_limit = lambda *_: 10
+        svc.planner.sync(self.now)
+        job = svc.planner.next_background("bybit", self.now)
+        self.assertEqual((job.kind, job.start_ms, job.end_ms), ("backfill", BASE, BASE + 4 * STEP))
+        self.assertFalse(svc.complete(job, FetchResult.success([candle(BASE + 2 * STEP),
+                                                                candle(BASE + 3 * STEP)]), self.now))
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"), [(BASE + 4 * STEP, BASE + 5 * STEP)])
+        gap, available = svc.planner.gaps(mid, "5m")
+        self.assertEqual((gap.start_ms, gap.end_ms, gap.failure_kind), (BASE, BASE + 2 * STEP, "empty"))
+        retry = svc.planner.next_background("bybit", available.next_attempt_ms)
+        self.assertEqual((retry.start_ms, retry.end_ms), (BASE + 2 * STEP, BASE + 4 * STEP))
+        self.assertTrue(svc.complete(retry, success(retry), available.next_attempt_ms))
+        self.assertEqual(svc.planner.gaps(mid, "5m"), [gap])
+
+    def test_observed_subwindow_is_prioritized_over_unattempted_older_backfill(self):
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE)])["AAA"]
+        self.seed(mid, "AAA", BASE + 9 * STEP, BASE + 10 * STEP)
+        self.now = BASE + 10 * STEP + DELAY
+        svc = self.service()
+        svc.planner.batch_limit = lambda *_: 4
+        svc.planner.sync(self.now)
+        job = svc.planner.next_background("bybit", self.now)
+        self.assertEqual((job.start_ms, job.end_ms), (BASE + 5 * STEP, BASE + 9 * STEP))
+        self.assertFalse(svc.complete(job, FetchResult.success(candle(BASE + i * STEP)
+                                                              for i in (6, 7, 8)), self.now))
+        retry_at = self.now + self.config.scheduling.retry_base_seconds * 1000
+        retry = svc.planner.next_background("bybit", retry_at)
+        self.assertEqual((retry.start_ms, retry.end_ms), (BASE + 6 * STEP, BASE + 9 * STEP))
+        self.assertTrue(svc.complete(retry, success(retry), retry_at))
+        remaining = svc.planner.next_background("bybit", retry_at)
+        self.assertEqual((remaining.start_ms, remaining.end_ms), (BASE + STEP, BASE + 5 * STEP))
+
+    def test_invalid_partial_does_not_infer_available_candles(self):
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE)])["AAA"]
+        self.seed(mid, "AAA", BASE + 3 * STEP, BASE + 4 * STEP)
+        self.now = BASE + 4 * STEP + DELAY
+        svc = self.service()
+        svc.planner.sync(self.now)
+        job = svc.planner.next_background("bybit", self.now)
+        self.assertFalse(svc.complete(job, FetchResult.success([candle(BASE + STEP),
+                                                                candle(job.end_ms)]), self.now))
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"), [(BASE + 3 * STEP, BASE + 4 * STEP)])
+        gaps = svc.planner.gaps(mid, "5m")
+        self.assertEqual([(g.start_ms, g.end_ms, g.failure_kind) for g in gaps],
+                         [(job.start_ms, job.end_ms, "invalid")])
+
+    def test_old_empty_gap_backs_off_durably_but_remains_pending(self):
+        start = BASE - 3 * 86400000
+        mid = self.markets([Market("A", "AAA", listing_ms=start)])["AAA"]
+        svc = self.service()
+        svc.planner.sync(self.now)
+        job = CandleJob("bybit", mid, "A", "AAA", "5m", start, start + STEP, "backfill")
+        delays = (1800, 3600, 7200, 14400, 28800, 57600, *([86400] * 5))
+        for attempts, delay in enumerate(delays, 1):
+            self.assertFalse(svc.complete(job, FetchResult.success([]), self.now))
+            gap = svc.planner.gaps(mid, "5m")[0]
+            self.assertEqual((gap.attempts, gap.status, gap.failure_kind), (attempts, "pending", "empty"))
+            self.assertEqual(gap.next_attempt_ms, self.now + delay * 1000)
+            self.now = gap.next_attempt_ms
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"), [])
+        self.registry.db.close()
+        self.registry = Registry(self.config.state_path)
+        svc = self.service()
+        svc.planner.sync(self.now)
+        self.assertEqual(svc.planner.gaps(mid, "5m")[0], gap)
+        self.assertFalse(svc.complete(job, FetchResult.retryable_failure("connection failed"), self.now))
+        self.assertEqual(svc.planner.gaps(mid, "5m")[0].next_attempt_ms,
+                         self.now + self.config.scheduling.retry_max_seconds * 1000)
+
+    def test_old_partial_window_retries_observed_run_without_reopening_deferred_holes(self):
+        start = BASE - 3 * 86400000
+        mid = self.markets([Market("A", "AAA", listing_ms=start)])["AAA"]
+        self.seed(mid, "AAA", start + 3 * STEP, start + 4 * STEP)
+        svc = self.service()
+        svc.planner.sync(self.now)
+        job = CandleJob("bybit", mid, "A", "AAA", "5m", start, start + 3 * STEP, "backfill")
+        for _ in range(7):
+            self.assertFalse(svc.complete(job, FetchResult.success([]), self.now))
+            self.now = svc.planner.gaps(mid, "5m")[0].next_attempt_ms
+        self.assertFalse(svc.complete(job, FetchResult.success([candle(start + STEP)]), self.now))
+        gaps = svc.planner.gaps(mid, "5m")[:3]
+        self.assertEqual([(g.start_ms, g.end_ms, g.failure_kind) for g in gaps],
+                         [(start, start + STEP, "empty"), (start + STEP, start + 2 * STEP, "partial"),
+                          (start + 2 * STEP, start + 3 * STEP, "empty")])
+        self.assertEqual(gaps[0].next_attempt_ms, self.now + 86400 * 1000)
+        self.assertEqual(gaps[2].next_attempt_ms, self.now + 86400 * 1000)
+        self.assertEqual(gaps[1].next_attempt_ms, self.now + 5000)
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"),
+                         [(start + 3 * STEP, start + 4 * STEP)])
+
+    def test_recent_empty_gap_keeps_existing_retry_ceiling(self):
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE)])["AAA"]
+        svc = self.service()
+        svc.planner.sync(self.now)
+        job = CandleJob("bybit", mid, "A", "AAA", "5m", BASE, BASE + STEP, "backfill")
+        for delay in (1800, 3600, 3600):
+            self.assertFalse(svc.complete(job, FetchResult.success([]), self.now))
+            gap = svc.planner.gaps(mid, "5m")[0]
+            self.assertEqual(gap.next_attempt_ms, self.now + delay * 1000)
+            self.now = gap.next_attempt_ms
 
     def test_documented_hyperliquid_retention_and_existing_older_history(self):
         self.config = replace(self.config, exchanges=("hyperliquid",))

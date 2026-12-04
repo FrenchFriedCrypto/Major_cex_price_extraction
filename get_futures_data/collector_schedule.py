@@ -17,6 +17,9 @@ from futures_common import (
 from futures_rate_limit import HYPERLIQUID_CANDLE_LIMIT
 
 
+HISTORICAL_EMPTY_AGE_MS = 24 * 60 * 60 * 1000
+
+
 def retreat(interval, boundary, count):
     if interval != "1M":
         return boundary - count * INTERVAL_MS[interval]
@@ -106,6 +109,26 @@ def missing_spans(coverage, start, end):
         cursor = max(cursor, b)
     if cursor < end:
         yield cursor, end
+
+
+def response_spans(interval, start, end, returned_opens):
+    """Partition a validated partial window into observed and absent ranges."""
+    spans = []
+    cursor = start
+    for open_ms in sorted(set(returned_opens)):
+        if not start <= open_ms < end or floor_to_candle_boundary(interval, open_ms) != open_ms:
+            raise ValueError("partial response hint is outside the requested candle grid")
+        if cursor < open_ms:
+            spans.append((cursor, open_ms, False))
+        next_open = advance_candle_open_ms(open_ms, interval, 1)
+        if spans and spans[-1][2] and spans[-1][1] == open_ms:
+            spans[-1] = (spans[-1][0], next_open, True)
+        else:
+            spans.append((open_ms, next_open, True))
+        cursor = next_open
+    if cursor < end:
+        spans.append((cursor, end, False))
+    return spans
 
 
 def reconcile_ranges(coverage, previous, start, end, reachable, active):
@@ -304,7 +327,8 @@ class SeriesPlanner:
                 AND (s.live_target_ms IS NULL OR COALESCE(s.last_verified_end_ms,-1)>=s.live_target_ms
                      OR g.start_ms<s.live_reserve_start_ms)
                 ORDER BY {('g.start_ms,' if exchange == 'hyperliquid' and kind == 'repair' else '')}
-                         s.last_background_ms,g.next_attempt_ms,g.end_ms DESC,g.market_id
+                         s.last_background_ms,CASE WHEN g.failure_kind='partial' THEN 0 ELSE 1 END,
+                         g.next_attempt_ms,g.end_ms DESC,g.market_id
                 LIMIT 1""", (*args, kind, now)).fetchone()
         if row is None:
             return None
@@ -393,7 +417,7 @@ class SeriesPlanner:
             self.db.execute("UPDATE candle_series SET last_background_ms=? WHERE market_id=? AND interval=?",
                             (now, *key))
 
-    def _retry_delay(self, attempts, failure, *, live=False, interval=None):
+    def _retry_delay(self, attempts, failure, *, live=False, interval=None, historical_empty=False):
         base = self.options.retry_base_seconds
         if not live:
             if failure == "empty":
@@ -401,12 +425,14 @@ class SeriesPlanner:
             elif failure == "terminal":
                 base = self.options.terminal_retry_seconds
         ceiling = self.options.retry_max_seconds
+        if historical_empty and failure == "empty" and not live:
+            ceiling = self.options.historical_empty_retry_max_seconds
         if live:
             ceiling = min(ceiling, max(base, INTERVAL_MS[interval] // 1000))
         delay = min(ceiling, base * 2 ** min(attempts - 1, 20))
         return int(max(1, min(ceiling, self.jitter(delay))) * 1000)
 
-    def record_failure(self, job, now, failure, message):
+    def record_failure(self, job, now, failure, message, *, returned_opens=None):
         key = job.series_key
         message = str(message)[:1000]
         with self.registry.transaction():
@@ -438,6 +464,9 @@ class SeriesPlanner:
                                 (now, *key))
             old = self.gaps(*key)
             new = []
+            historical = job.kind in {"backfill", "repair"}
+            partial_spans = (response_spans(job.interval, job.start_ms, job.end_ms, returned_opens)
+                             if historical and failure == "partial" and returned_opens is not None else None)
             for gap in old:
                 a, b = max(gap.start_ms, job.start_ms), min(gap.end_ms, job.end_ms)
                 if a >= b or gap.status != "pending":
@@ -452,11 +481,32 @@ class SeriesPlanner:
                 if gap.start_ms < a:
                     new.append(replace(gap, end_ms=a))
                 attempts = gap.attempts + 1
+                if partial_spans is not None:
+                    # A partial response supplies scheduling hints only. Keep
+                    # every candle pending until a complete subwindow is fetched.
+                    for start, end, present in partial_spans:
+                        start, end = max(a, start), min(b, end)
+                        if start >= end:
+                            continue
+                        kind = "partial" if present else "empty"
+                        delay = self._retry_delay(1 if present else attempts, kind,
+                                                  historical_empty=end <= now - HISTORICAL_EMPTY_AGE_MS)
+                        new.append(replace(gap, start_ms=start, end_ms=end, attempts=attempts,
+                                           next_attempt_ms=now + delay,
+                                           batch_limit=count_candles(job.interval, start, end),
+                                           failure_kind=kind,
+                                           last_error=(message if present else
+                                                       "no candles returned for this subrange of a partial response")))
+                    if b < gap.end_ms:
+                        new.append(replace(gap, start_ms=b))
+                    continue
                 limit = gap.batch_limit
                 if failure == "partial":
                     limit = max(1, count_candles(job.interval, job.start_ms, job.end_ms) // 2)
                 new.append(replace(gap, start_ms=a, end_ms=b, attempts=attempts,
-                                   next_attempt_ms=now + self._retry_delay(attempts, failure),
+                                   next_attempt_ms=now + self._retry_delay(
+                                       attempts, failure,
+                                       historical_empty=historical and b <= now - HISTORICAL_EMPTY_AGE_MS),
                                    batch_limit=limit, failure_kind=failure, last_error=message))
                 if b < gap.end_ms:
                     new.append(replace(gap, start_ms=b))

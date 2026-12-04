@@ -219,6 +219,15 @@ with evenly spaced request starts shared by workers/processes and a shared
 30/60/120-second cooldown on consecutive HTTP 429 responses
 (longer `Retry-After` values are honored). If throttling persists, check for
 other consumers on the same public IP and lower the Bitget budget further.
+For historical candle gaps, a successful but empty response older than 24
+hours is retried with a separate exponential ceiling of one day
+(`historical_empty_retry_max_seconds`). Recent, live and network-error retries
+retain their normal limits. A valid partial historical response splits the
+pending range at the actual returned/missing boundaries: observed contiguous
+subwindows are re-requested promptly, and missing subwindows back off as
+empty responses. No partial data is committed, no gap is declared verified or
+permanently unreachable based on an empty response, and retry metadata is
+persisted in the catalog. Existing progress is preserved on restart.
 Stop the collector gracefully before applying config changes. On Windows:
 
 ```powershell
