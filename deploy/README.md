@@ -73,14 +73,18 @@ Hyperliquid is enabled at the owner's request, with its existing conservative
 weighted rate budget and documented history limit. Linux acceptance is still required.
 The service sets `FUTURES_RATE_LIMIT_STATE_DIR` to a persistent, separate path.
 
-**Measured archive RAM note for VM acceptance:** the real 8,647,550-row MEXC
-5m October 2026 month safely failed Python compaction at the repository's
-1 GiB DuckDB archive setting and at 2 GiB with two threads on Windows. A
-separate 4 GiB setting succeeded, with approximately 2.7 GiB process peak
-working set. Inspect the actual VM RAM/headroom and measure this monthly
-rewrite before accepting the service; a VM with only 4 GiB total RAM is not
-a safe assumption for a 4 GiB archive cap. The production config was not
-changed during benchmarking. See [real production parity and release results](../rust/futures-collector/PRODUCTION_PARITY_RESULTS.md).
+**Measured archive RAM note for VM acceptance:** with the earlier Python
+window-based merge, the real 8,647,550-row MEXC 5m October 2026 month safely
+failed compaction at 1 GiB and at 2 GiB with two threads on Windows; 4 GiB
+succeeded with approximately 2.7 GiB process peak working set. The current
+writer avoids the redundant window sort, streams ordered Arrow batches, and
+defaults to one DuckDB thread with insertion-order preservation disabled
+(explicit canonical output ordering is retained). A synthetic 1,500,000-row
+correction and rewrite passes at 128 MiB, where the earlier query failed.
+The default archive cap remains 1 GiB; the largest real month still needs
+remeasurement on the VM. Check total/available RAM and disk headroom before
+raising `archive_memory_mib`; the DuckDB limit is not a process RSS limit.
+See [real production parity and release results](../rust/futures-collector/PRODUCTION_PARITY_RESULTS.md).
 
 ## 3. Transfer the activated baseline, then verify on Linux
 

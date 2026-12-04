@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "get_futures_data"))
 
-from collector_archive import ArchivePublisher
+from collector_archive import ArchivePublisher, _connect, _merge_rows, _write_generation
 from collector_archive_common import ArchiveError, Partition, PRICE_SCHEMA, sha256_file, utc_ms
 from collector_config import load_config
 from collector_markets import Market
@@ -112,6 +112,37 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(part["coverage"]["status"], "partial")
         self.assertEqual(json.loads(self.publisher.manifest_path.read_bytes()), manifest)
         self.assertEqual(self.publisher.verify_current(), manifest)
+
+    def test_large_correction_merge_and_sort_under_low_memory_limit(self):
+        # Many symbols and rows, plus a smaller set of corrected keys. The
+        # former window-plus-sort plan exhausted this memory budget.
+        config = replace(self.config, archive_memory_mib=128, archive_threads=1,
+                         row_group_rows=16384, max_file_rows=262144)
+        count, corrections = 1_500_000, 100_000
+        scratch = self.root / "low-memory-merge"
+        scratch.mkdir()
+        with _connect(config, scratch) as connection:
+            connection.execute(f'''CREATE VIEW previous_rows AS SELECT
+                'SYM'||(i%600)::VARCHAR AS "Symbol",
+                make_timestamptz({MONTH_START * 1000} + (i//600)*300000000) AS "Open time",
+                10.0::DOUBLE AS "Open", 12.0::DOUBLE AS "High", 9.0::DOUBLE AS "Low",
+                10.0::DOUBLE AS "Close", 1.5::DOUBLE AS "Volume",
+                make_timestamptz({MONTH_START * 1000} + (i//600)*300000000+299999000) AS "Close time",
+                'id-'||(i%600)::VARCHAR AS "Instrument id", 1::BIGINT AS "Lifecycle",
+                i::BIGINT AS "Revision" FROM range({count}) AS r(i)''')
+            connection.execute(f'''CREATE VIEW hot_delta AS SELECT * REPLACE (
+                "Revision"+{count} AS "Revision", 11.0::DOUBLE AS "Close")
+                FROM previous_rows WHERE "Revision"<{corrections}''')
+            _merge_rows(connection, corrections)
+            files = _write_generation(connection, "merged", Partition("bybit", "5m", 2026, 11),
+                                      "a" * 32, config, scratch)
+            self.assertEqual(sum(file["row_count"] for file in files), count)
+            self.assertTrue(all(file["row_count"] <= config.max_file_rows for file in files))
+            result = connection.read_parquet([str(self.root / file["path"]) for file in files],
+                                             hive_partitioning=False).aggregate('''count(*),
+                sum("Revision"), sum("Close"), count(*) FILTER (WHERE "Revision">=1500000)''').fetchone()
+            self.assertEqual(result, (count, count * (count - 1) // 2 + corrections * count,
+                                      10.0 * count + corrections, corrections))
 
     def test_daily_append_and_correction_replace_only_affected_partition(self):
         self.commit("AAA", BASE, 2)

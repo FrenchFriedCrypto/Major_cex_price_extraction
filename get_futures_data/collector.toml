@@ -19,7 +19,8 @@ compression_level = 3
 row_group_rows = 122880
 max_file_rows = 4915200
 archive_memory_mib = 1024
-archive_threads = 2
+# Keep the archive's blocking sort/merge operators within a small VM budget.
+archive_threads = 1
 min_free_mib = 1024
 maintenance_poll_seconds = 30
 retirement_min_age_days = 7

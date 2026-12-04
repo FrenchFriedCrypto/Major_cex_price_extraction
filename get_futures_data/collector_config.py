@@ -222,7 +222,7 @@ def load_config(path: Path, *, data_directory: Path | None = None) -> CollectorC
         _integer(storage.get("hot_other_hours", 168), "hot_other_hours", 1, 8760),
         max_file_rows,
         _integer(storage.get("archive_memory_mib", 1024), "archive_memory_mib", 128, 65536),
-        _integer(storage.get("archive_threads", 2), "archive_threads", 1, 16),
+        _integer(storage.get("archive_threads", 1), "archive_threads", 1, 16),
         _integer(storage.get("min_free_mib", 1024), "min_free_mib", 0, 1048576),
         _integer(storage.get("maintenance_poll_seconds", 30), "maintenance_poll_seconds", 1, 3600),
         _integer(storage.get("retirement_min_age_days", 7), "retirement_min_age_days", 1, 3650),

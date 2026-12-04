@@ -200,6 +200,7 @@ def _connect(config, scratch):
     connection = duckdb.connect(":memory:", config={
         "memory_limit": f"{config.archive_memory_mib}MiB",
         "threads": str(config.archive_threads),
+        "preserve_insertion_order": "false",
         "temp_directory": str(scratch / "duckdb-spill"),
         "max_temp_directory_size": f"{spill_mib}MiB",
     })
@@ -266,7 +267,9 @@ def _validate_relation(connection, name, part, high_water, now_ms, config):
 
 
 def _ordered_tables(connection, relation, config):
-    query = connection.execute(f"SELECT {ALL_COLUMNS} FROM {relation} ORDER BY {', '.join(ORDER_COLUMNS)}")
+    # The relation reader executes lazily, rather than materializing a complete
+    # connection.execute() result before the first Arrow batch is consumed.
+    query = connection.sql(f"SELECT {ALL_COLUMNS} FROM {relation} ORDER BY {', '.join(ORDER_COLUMNS)}")
     # DuckDB 1.x changed the Arrow reader method name; support both.
     reader = (query.to_arrow_reader(config.row_group_rows) if hasattr(query, "to_arrow_reader")
               else query.fetch_record_batch(config.row_group_rows))
@@ -275,6 +278,17 @@ def _ordered_tables(connection, relation, config):
             yield pa.Table.from_batches([batch]).cast(PRICE_SCHEMA)
     finally:
         reader.close()
+
+
+def _merge_rows(connection, overlap):
+    """Combine validated unique inputs; hot revisions are newer than old rows."""
+    # Only the overlapping keys need a replacement. Avoid a full-partition
+    # window sort followed by the output sort, which can exhaust DuckDB's cap.
+    old_filter = (f"WHERE NOT EXISTS (SELECT 1 FROM hot_delta h WHERE {_key_join('p', 'h')})"
+                  if overlap else "")
+    connection.execute(f"""CREATE VIEW merged AS
+        SELECT {ALL_COLUMNS} FROM previous_rows p {old_filter}
+        UNION ALL SELECT {ALL_COLUMNS} FROM hot_delta""")
 
 
 def _write_generation(connection, relation, part, generation, config, scratch):
@@ -361,13 +375,7 @@ def _prepare_partition(config, db, part, old, after_revision, high_water, now_ms
             if _validate_relation(connection, "previous_rows", part, after_revision,
                                   now_ms, config) != old_count:
                 raise ArchiveError("old generation row count differs from catalog")
-            connection.execute(
-                f"""CREATE VIEW merged AS SELECT {ALL_COLUMNS} FROM (
-                         SELECT {ALL_COLUMNS} FROM previous_rows
-                         UNION ALL SELECT {ALL_COLUMNS} FROM hot_delta
-                     ) QUALIFY row_number() OVER (
-                         PARTITION BY {', '.join(KEY_COLUMNS)} ORDER BY "Revision" DESC)=1"""
-            )
+            _merge_rows(connection, overlap)
             expected = old_count + delta_rows - overlap
             count = _validate_relation(connection, "merged", part, high_water, now_ms, config)
             if count != expected:
