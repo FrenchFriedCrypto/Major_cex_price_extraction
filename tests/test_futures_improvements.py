@@ -115,6 +115,33 @@ class SharedRateLimiterTests(unittest.TestCase):
         self.assertEqual(frl.MEXC_REQUESTS_PER_SECOND, 8)
         self.assert_shared_limit(frl.MEXC_REQUESTS_PER_SECOND)
 
+    def test_exchange_limiters_space_bybit_and_bitget_requests(self):
+        with patch.object(frl, "_LIMITERS", {}), patch.object(frl, "_EXCHANGE_BUDGETS", {
+            "bitget": 4, "bybit": 8, "mexc": 8, "hyperliquid": 1020,
+        }):
+            self.assertEqual(frl.get_exchange_rate_limiter("bitget").min_interval_seconds, 0.25)
+            self.assertEqual(frl.get_exchange_rate_limiter("bybit").min_interval_seconds, 0.125)
+            self.assertEqual(frl.get_exchange_rate_limiter("mexc").min_interval_seconds, 0.0)
+            self.assertEqual(frl.get_exchange_rate_limiter("hyperliquid").min_interval_seconds, 0.0)
+
+    def test_paced_workers_share_request_spacing_and_cooldown(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "tests") as temp_dir:
+            clock = FakeClock()
+            path = Path(temp_dir) / "bitget.json"
+            first, second = [frl.CrossProcessRollingRateLimiter(
+                path, 4, 1, clock=clock.time, sleeper=clock.sleep, min_interval_seconds=0.25,
+            ) for _ in range(2)]
+            starts = []
+            for worker in (first, second, first, second, first):
+                worker.acquire()
+                starts.append(clock.now)
+            self.assertEqual(starts, [0, 0.25, 0.5, 0.75, 1.0])
+            first.block_for(30)
+            second.acquire()
+            self.assertEqual(clock.now, 31.0)
+            first.acquire()
+            self.assertEqual(clock.now, 31.25)
+
     def test_ccxt_buffer_and_batch_dependent_costs(self):
         self.assertEqual(frl.HYPERLIQUID_WEIGHT_PER_MINUTE, 1020)
         url = "https://fapi.binance.com/fapi/v1/klines"

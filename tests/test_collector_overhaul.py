@@ -47,7 +47,7 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.intervals, ("5m", "4h"))
             self.assertEqual(config.settlement_delay_seconds, 30)
             self.assertEqual(config.scheduling.workers["bitget"], 2)
-            self.assertEqual(config.scheduling.rate_budgets["bitget"], 8)
+            self.assertEqual(config.scheduling.rate_budgets["bitget"], 4)
             self.assertFalse(root.exists())
             self.assertEqual(main(["--data-directory", str(root), "status"]), 0)
             self.assertFalse(root.exists())
@@ -68,7 +68,7 @@ class ConfigTests(unittest.TestCase):
                             encoding="utf-8")
             config = load_config(path)
             self.assertEqual(config.scheduling.workers["bitget"], 2)
-            self.assertEqual(config.scheduling.rate_budgets["bitget"], 8)
+            self.assertEqual(config.scheduling.rate_budgets["bitget"], 4)
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -291,8 +291,8 @@ class HttpTests(unittest.TestCase):
         self.assertFalse(result.succeeded)
         self.assertEqual(result.status_code, 429)
         self.assertEqual(shared.acquire.call_count, 3)
-        self.assertEqual([call.args[0] for call in shared.block_for.call_args_list], [10, 20, 40])
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], [10, 20])
+        self.assertEqual([call.args[0] for call in shared.block_for.call_args_list], [30, 60, 120])
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [30, 60])
 
     def test_bitget_honors_longer_retry_after(self):
         throttled = Mock(status_code=429, headers={"Retry-After": "35"}, text="limited")
@@ -324,7 +324,7 @@ class HttpTests(unittest.TestCase):
             self.assertFalse(result.succeeded)
             self.assertEqual(now(), 100.0)
             second_worker.acquire()
-            self.assertEqual(now(), 110.0)
+            self.assertEqual(now(), 130.0)
 
     def test_retry_after_and_endpoint_budget_each_attempt(self):
         response = Mock(status_code=429, headers={"Retry-After": "7"}, text="limited")

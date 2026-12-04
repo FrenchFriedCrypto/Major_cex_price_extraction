@@ -18,7 +18,7 @@ NATIVE_INTERVALS = {
 
 DEFAULT_WORKERS = {"bybit": 4, "mexc": 3, "bitget": 2, "hyperliquid": 2}
 MAX_RATE_BUDGETS = {"bybit": 8, "mexc": 8, "bitget": 8, "hyperliquid": 1020}
-DEFAULT_RATE_BUDGETS = dict(MAX_RATE_BUDGETS)
+DEFAULT_RATE_BUDGETS = {**MAX_RATE_BUDGETS, "bitget": 4}
 MAX_BATCH_CANDLES = {"bybit": 1000, "mexc": 2000, "bitget": 200, "hyperliquid": 5000}
 
 

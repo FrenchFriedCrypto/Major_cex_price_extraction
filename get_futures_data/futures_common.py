@@ -59,7 +59,7 @@ OUTPUT_COLUMNS = ["Open time", "Open", "High", "Low", "Close", "Volume", "Close 
 REQUEST_TIMEOUT = 10
 MAX_RETRIES = 3
 RETRY_SLEEP_SECONDS = 1
-BITGET_429_COOLDOWN_SECONDS = 10
+BITGET_429_COOLDOWN_SECONDS = 30
 SLEEP_BETWEEN_CALLS = 0.2  # Legacy collectors/reconciliation only.
 DEFAULT_START_DT = datetime(2023, 1, 1, tzinfo=timezone.utc)
 BATCH_CANDLES = 1000
@@ -732,7 +732,7 @@ def request_json_result(
                 if bitget_throttled:
                     # Bitget can throttle an IP below the published ceiling.
                     # Back off all local workers, even without Retry-After.
-                    backoff = min(60, BITGET_429_COOLDOWN_SECONDS * 2 ** min(attempt - 1, 3))
+                    backoff = min(120, BITGET_429_COOLDOWN_SECONDS * 2 ** min(attempt - 1, 2))
                     delay_seconds = max(delay_seconds, backoff)
                 if response.status_code in {418, 429} and (retry_after is not None or service_request_active()
                                                            or bitget_throttled):

@@ -152,6 +152,7 @@ class CrossProcessRollingRateLimiter:
         *,
         clock: Clock = time.time,
         sleeper: Sleeper = time.sleep,
+        min_interval_seconds: float = 0.0,
         lock_poll_seconds: float = RATE_LIMIT_LOCK_POLL_SECONDS,
         lock_stale_seconds: float = RATE_LIMIT_LOCK_STALE_SECONDS,
     ) -> None:
@@ -159,9 +160,12 @@ class CrossProcessRollingRateLimiter:
             raise ValueError("capacity must be at least 1")
         if window_seconds <= 0:
             raise ValueError("window_seconds must be positive")
+        if not math.isfinite(min_interval_seconds) or not 0 <= min_interval_seconds <= window_seconds:
+            raise ValueError("min_interval_seconds must be between zero and the rolling window")
         self.state_path = Path(state_path)
         self.capacity = int(capacity)
         self.window_seconds = float(window_seconds)
+        self.min_interval_seconds = float(min_interval_seconds)
         self._clock = clock
         self._sleeper = sleeper
         self._lock_path = self.state_path.with_suffix(self.state_path.suffix + ".lock")
@@ -186,6 +190,10 @@ class CrossProcessRollingRateLimiter:
 
                 if blocked_until > now:
                     wait_seconds = blocked_until - now
+                elif events and self.min_interval_seconds and now < events[-1]["time"] + self.min_interval_seconds:
+                    # Space request starts across workers/processes. A rolling
+                    # limit alone permits an entire second's budget in a burst.
+                    wait_seconds = events[-1]["time"] + self.min_interval_seconds - now
                 elif used_weight + weight <= self.capacity:
                     events.append(
                         {
@@ -403,6 +411,7 @@ def get_exchange_rate_limiter(exchange: str) -> CrossProcessRollingRateLimiter:
                 RATE_LIMIT_STATE_DIR / f"{exchange}.json",
                 capacity,
                 window_seconds,
+                min_interval_seconds=window_seconds / capacity if exchange in {"bitget", "bybit"} else 0.0,
                 sleeper=service_aware_sleep,
             )
             _LIMITERS[exchange] = limiter

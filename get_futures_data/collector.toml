@@ -63,8 +63,8 @@ hyperliquid = 2
 # CCXT endpoint pacing at 85% utilization, rounded down for integer budgets.
 bybit = 8
 mexc = 8
-# Leave additional headroom for shared-IP throttling and request bursts.
-bitget = 8
+# Lower than the shared-IP ceiling after repeated live 429 responses.
+bitget = 4
 hyperliquid = 1020
 
 [scheduling.batch_candles]
