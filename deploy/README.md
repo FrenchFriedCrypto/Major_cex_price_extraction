@@ -153,7 +153,7 @@ python3 deploy/run_tmux.py status
 python3 deploy/run_tmux.py attach
 # Detach without stopping: Ctrl+B, then D.
 python3 deploy/run_tmux.py logs   # recent pane history, not a persistent log
-python3 deploy/run_tmux.py stop   # requests graceful shutdown; wait for exit
+python3 deploy/run_tmux.py stop   # signals the collector and waits for exit
 ```
 
 The single `futures-collector` session runs `futures_collector.py run-collector`
@@ -178,6 +178,11 @@ Repeated starts do not create another session. tmux survives SSH logout, but
 does not automatically restart the collector after a crash or VM reboot; use
 systemd for unattended production supervision. The status command reports the
 pane, not collector health; use `collector-status` and `sample` below for that.
+`stop` sends SIGTERM to the collector process and waits up to 15 minutes for
+outstanding collection and archive work. Use `stop --timeout 60` for a shorter
+wait; expiry reports an unfinished shutdown, never kills a running collector.
+If tmux retains an exited collector pane, the runner removes only that dead
+pane. Other sessions and any unrelated panes are left untouched.
 
 If intentionally starting collection from scratch rather than transferring the
 historical migration, use the explicit standalone mode:
