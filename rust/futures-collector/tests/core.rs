@@ -263,6 +263,8 @@ fn python_config_compatible() {
     assert_eq!(c.collector.exchanges, Exchange::ALL);
     assert_eq!(Config::default().collector.exchanges, Exchange::ALL);
     assert_eq!(c.scheduling.rate_budgets[&Exchange::Hyperliquid], 1020);
+    assert_eq!(c.scheduling.rate_budgets[&Exchange::Bybit], 4);
+    assert_eq!(Config::default().scheduling.rate_budgets[&Exchange::Bybit], 4);
     let mut bad = c.clone();
     bad.scheduling.rate_budgets.insert(Exchange::Bybit, 9);
     assert!(bad.validate().is_err());
@@ -495,6 +497,21 @@ fn native_requests_and_strict_volume() {
     let hl =
         exchanges::candle_request(&c, Exchange::Hyperliquid, "AAA", Interval::M5, span).unwrap();
     assert_eq!(hl.weight, 104);
+    assert_eq!(hl.body.unwrap()["req"]["endTime"], json!(span.end_ms));
+    let row = |t| json!({"s":"AAA","i":"5m","t":t,"T":t+STEP-1,"o":"10","h":"12","l":"9","c":"10","v":"1"});
+    let payload = json!([row(START), row(span.end_ms), row(span.end_ms + STEP)]);
+    let rows = exchanges::parse_candle_window(
+        Exchange::Hyperliquid,
+        "AAA",
+        Interval::M5,
+        span,
+        &payload,
+    )
+    .unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.open_ms).collect::<Vec<_>>(),
+        vec![START, span.end_ms + STEP]
+    );
     let payload = json!({"retCode":0,"result":{"list":[[START,"10","12","9","11","5","42"]]}});
     assert_eq!(
         exchanges::parse_candles(Exchange::Bybit, "AAA", Interval::M5, &payload).unwrap()[0].volume,

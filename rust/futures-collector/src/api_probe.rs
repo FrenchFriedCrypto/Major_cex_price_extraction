@@ -80,7 +80,7 @@ pub fn run(cfg: &Config, path: &Path) -> Result<Value> {
                     if c.exchange == Exchange::Hyperliquid && payload.is_null() {
                         json!({"status":"retryable"})
                     } else {
-                        match exchanges::parse_candles(c.exchange, symbol, i, &payload) {
+                        match exchanges::parse_candle_window(c.exchange, symbol, i, span, &payload) {
                             Ok(rows) if rows.is_empty() => json!({"status":"empty"}),
                             Ok(rows) => match validation::validate_window(
                                 &rows,

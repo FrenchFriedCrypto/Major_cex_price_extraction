@@ -164,7 +164,7 @@ impl Default for Scheduling {
                 .collect(),
             rate_budgets: Exchange::ALL
                 .into_iter()
-                .map(|e| (e, e.max_rate()))
+                .map(|e| (e, e.default_rate()))
                 .collect(),
             batch_candles: Exchange::ALL
                 .into_iter()
@@ -275,7 +275,7 @@ impl Config {
             range("workers", *x.workers.entry(e).or_insert(e.workers()), 1, 16)?;
             range(
                 "rate budget",
-                *x.rate_budgets.entry(e).or_insert(e.max_rate()),
+                *x.rate_budgets.entry(e).or_insert(e.default_rate()),
                 if e == Exchange::Hyperliquid { 104 } else { 1 },
                 e.max_rate(),
             )?;

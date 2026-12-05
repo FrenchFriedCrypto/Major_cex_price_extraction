@@ -156,7 +156,9 @@ pub fn candle_request(
             "https://api.hyperliquid.xyz/info",
             &[],
             Some(
-                json!({"type":"candleSnapshot","req":{"coin":symbol,"interval":native,"startTime":start,"endTime":end-1}}),
+                // Historical responses can floor endTime and exclude the
+                // boundary candle. end - 1 can lose the final closed candle.
+                json!({"type":"candleSnapshot","req":{"coin":symbol,"interval":native,"startTime":start,"endTime":end}}),
             ),
             104,
             false,
@@ -339,6 +341,22 @@ pub fn parse_candles(
         }
     }
     Ok(out)
+}
+
+pub fn parse_candle_window(
+    e: Exchange,
+    symbol: &str,
+    i: Interval,
+    span: Span,
+    payload: &Value,
+) -> Result<Vec<Candle>> {
+    let mut rows = parse_candles(e, symbol, i, payload)?;
+    if e == Exchange::Hyperliquid {
+        // Recent responses can include the exact end boundary instead.
+        // Do not suppress any other out-of-window or missing candles.
+        rows.retain(|row| row.open_ms != span.end_ms);
+    }
+    Ok(rows)
 }
 
 pub fn bybit_page(v: &Value) -> Result<(&Vec<Value>, &str)> {

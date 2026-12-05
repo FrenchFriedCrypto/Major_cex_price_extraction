@@ -257,8 +257,9 @@ fn replay(store: &mut Store, cfg: &Config, fixture: &Path) -> Result<Value> {
                     kind,
                 )?;
                 let spec = exchanges::candle_request(cfg, exchange, &symbol, interval, job.span)?;
-                let failure = match exchanges::parse_candles(exchange, &symbol, interval, &payload)
-                {
+                let failure = match exchanges::parse_candle_window(
+                    exchange, &symbol, interval, job.span, &payload,
+                ) {
                     Ok(rows) if rows.is_empty() => {
                         Some(("empty", "valid empty provider response".to_string()))
                     }

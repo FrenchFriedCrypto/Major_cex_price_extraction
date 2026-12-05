@@ -47,6 +47,7 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.intervals, ("5m", "4h"))
             self.assertEqual(config.settlement_delay_seconds, 30)
             self.assertEqual(config.scheduling.workers["bitget"], 2)
+            self.assertEqual(config.scheduling.rate_budgets["bybit"], 4)
             self.assertEqual(config.scheduling.rate_budgets["bitget"], 4)
             self.assertEqual(config.scheduling.historical_empty_retry_max_seconds, 86400)
             self.assertFalse(root.exists())
@@ -62,13 +63,14 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     load_config(path)
 
-    def test_omitted_bitget_settings_use_conservative_defaults(self):
+    def test_omitted_rate_settings_use_conservative_defaults(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "minimal.toml"
             path.write_text('[collector]\nexchanges=["bitget"]\n[storage]\ndata_directory="data"\n',
                             encoding="utf-8")
             config = load_config(path)
             self.assertEqual(config.scheduling.workers["bitget"], 2)
+            self.assertEqual(config.scheduling.rate_budgets["bybit"], 4)
             self.assertEqual(config.scheduling.rate_budgets["bitget"], 4)
 
     def test_historical_empty_retry_ceiling_cannot_be_below_normal_ceiling(self):

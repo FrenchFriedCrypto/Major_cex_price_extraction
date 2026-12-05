@@ -24,6 +24,10 @@ candle weight reservations and refunds, rather than replacing them with the
 lower flat CCXT endpoint cost.
 
 Both service TOMLs and their configuration validators enforce these ceilings.
+The Bybit service defaults to 4 requests/s (250 ms between starts in Python), below
+its 8 requests/s ceiling, following repeated API retCode 10006 responses.
+This is a conservative operational starting point, not a guarantee against
+throttling; monitor live lag and rate-limit retries before increasing it.
 Python spot/symbol Bybit and Bitget requests use the same on-disk limiter
 as Python futures requests. Python and Rust collectors have separate state
 directories; do not run both as independent collectors on the same IP.

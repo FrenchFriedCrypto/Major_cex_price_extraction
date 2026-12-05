@@ -322,7 +322,9 @@ impl HttpPool {
                     reason: "Hyperliquid request failed".into(),
                 }
             }
-            Ok(v) => match exchanges::parse_candles(job.exchange, &job.symbol, job.interval, &v) {
+            Ok(v) => match exchanges::parse_candle_window(
+                job.exchange, &job.symbol, job.interval, job.span, &v,
+            ) {
                 Ok(rows) => FetchOutcome::Success { rows },
                 Err(e) => FetchOutcome::TerminalFailure {
                     reason: e.to_string(),

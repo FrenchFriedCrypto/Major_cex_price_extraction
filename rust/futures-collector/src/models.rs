@@ -40,6 +40,12 @@ impl Exchange {
             Self::Hyperliquid => 5000,
         }
     }
+    pub const fn default_rate(self) -> u32 {
+        match self {
+            Self::Bybit => 4,
+            _ => self.max_rate(),
+        }
+    }
     pub fn native(self, i: Interval) -> bool {
         use Interval::*;
         match self {

@@ -126,7 +126,9 @@ def fetch_klines(symbol: str, api_interval: str, start_ms: int, end_ms: int) -> 
             "coin": symbol,
             "interval": api_interval,
             "startTime": start_ms,
-            "endTime": end_ms - 1,
+            # Historical responses can floor endTime and exclude its candle.
+            # Use the exact boundary to avoid dropping the last closed candle.
+            "endTime": end_ms,
         },
     }
     request_weight = HYPERLIQUID_CANDLE_RESERVED_WEIGHT
@@ -151,7 +153,12 @@ def fetch_klines(symbol: str, api_interval: str, start_ms: int, end_ms: int) -> 
             if (item.get("s", symbol) != symbol or item.get("i", api_interval) != api_interval
                     or ("T" in item and int(item["T"]) != candle_close_ms(int(item["t"]), api_interval))):
                 return FetchResult.terminal_failure("Hyperliquid candle identity/grid mismatch")
-            rows.append([item["t"], item["o"], item["h"], item["l"], item["c"], item["v"]])
+            row = [item["t"], item["o"], item["h"], item["l"], item["c"], item["v"]]
+            # Recent responses can instead include the candle at endTime.
+            # Discard only that expected extra; strict window validation
+            # still rejects other out-of-window or missing candles.
+            if float(item["t"]) != end_ms:
+                rows.append(row)
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             return FetchResult.terminal_failure(
                 f"Missing Hyperliquid kline field {exc} for {symbol}: {item!r}"

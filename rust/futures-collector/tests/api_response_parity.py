@@ -155,7 +155,7 @@ def capture():
         m=importlib.import_module(f"01_futures_{ex}")
         for interval in ("5m","4h"):
             time.sleep(1);now=int(time.time()*1000);end=ref.settled_candle_end_ms(interval,now);start=end-ref.INTERVAL_MS[interval];s=symbols[ex];api=m.INTERVALS[interval]
-            url,params,body=(m.KLINE_URL,{"category":"linear","symbol":s,"interval":api,"start":start,"end":end-1,"limit":1000},None) if ex=="bybit" else (f"{m.KLINE_URL}/{s}",{"interval":api,"start":start//1000,"end":(end-1)//1000},None) if ex=="mexc" else (m.KLINE_URL,{"symbol":s,"productType":"USDT-FUTURES","granularity":api,"startTime":str(start),"endTime":str(end),"limit":"200"},None) if ex=="bitget" else (urls[ex],None,{"type":"candleSnapshot","req":{"coin":s,"interval":api,"startTime":start,"endTime":end-1}})
+            url,params,body=(m.KLINE_URL,{"category":"linear","symbol":s,"interval":api,"start":start,"end":end-1,"limit":1000},None) if ex=="bybit" else (f"{m.KLINE_URL}/{s}",{"interval":api,"start":start//1000,"end":(end-1)//1000},None) if ex=="mexc" else (m.KLINE_URL,{"symbol":s,"productType":"USDT-FUTURES","granularity":api,"startTime":str(start),"endTime":str(end),"limit":"200"},None) if ex=="bitget" else (urls[ex],None,{"type":"candleSnapshot","req":{"coin":s,"interval":api,"startTime":start,"endTime":end}})
             c=send(f"capture-{ex}-{interval}",ex,"candle",url,params,body,symbol=s,interval=interval,start_ms=start,end_ms=end);cases.append(c)
             if c["status"] is None or c["status"] in (403,418,429,451):break
             if ex=="bybit":

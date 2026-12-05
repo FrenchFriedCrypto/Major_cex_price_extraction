@@ -28,7 +28,8 @@ from collector_service import ContinuousCollector, ExchangeWorkerPool
 from collector_state import Registry
 from collector_storage import HotStore
 from futures_collector import DiscoveryScheduler
-from futures_common import FetchResult, FetchStatus, RequestResult, RequestStatus, expected_open_times
+from futures_common import (FetchResult, FetchStatus, RequestResult, RequestStatus,
+                            KlineValidationError, expected_open_times, validate_raw_kline_rows)
 import futures_rate_limit as rate
 
 
@@ -636,8 +637,54 @@ class ExchangeAndRateTests(unittest.TestCase):
              "l":"9", "c":"10", "v":"1.5"}]) as request:
             result = adapter.fetch(job)
         self.assertTrue(result.succeeded)
-        self.assertEqual(request.call_args.args[0]["req"]["endTime"], BASE + STEP - 1)
+        self.assertEqual(request.call_args.args[0]["req"]["endTime"], BASE + STEP)
         self.assertEqual(result.rows[0][-1], "1.5")
+
+    def test_hyperliquid_end_boundary_preserves_last_closed_candle(self):
+        adapter = ExchangeAdapter("hyperliquid", load_config(CONFIG))
+        for interval, step in (("5m", STEP), ("4h", FOUR_HOURS)):
+            for count in (1, 3):
+                with self.subTest(interval=interval, count=count):
+                    job = CandleJob("hyperliquid", 1, "ICP", "ICP", interval,
+                                    BASE, BASE + count * step, "backfill")
+
+                    def snapshot(payload, **kwargs):
+                        req = payload["req"]
+                        # Reproduce the observed live API behavior: floor
+                        # the end timestamp and exclude that boundary.
+                        end = req["endTime"] // step * step
+                        return [{"s": "ICP", "i": interval, "t": t, "T": t + step - 1,
+                                 "o": "10", "h": "12", "l": "9", "c": "10", "v": "1.5"}
+                                for t in range(req["startTime"], end, step)]
+
+                    with patch.object(adapter.module, "post_info", side_effect=snapshot):
+                        result = adapter.fetch(job)
+                    self.assertTrue(result.succeeded)
+                    self.assertEqual([row[0] for row in result.rows],
+                                     list(range(job.start_ms, job.end_ms, step)))
+
+    def test_hyperliquid_only_excludes_exact_end_boundary(self):
+        adapter = ExchangeAdapter("hyperliquid", load_config(CONFIG))
+        job = CandleJob("hyperliquid", 1, "SUPER", "SUPER", "5m",
+                        BASE, BASE + STEP, "live")
+
+        def row(t):
+            return {"s": "SUPER", "i": "5m", "t": t, "T": t + STEP - 1,
+                    "o": "10", "h": "12", "l": "9", "c": "10", "v": "1.5"}
+
+        def fetch(*opens):
+            with patch.object(adapter.module, "post_info", return_value=[row(t) for t in opens]):
+                return adapter.fetch(job)
+
+        result = fetch(BASE, job.end_ms)
+        self.assertTrue(result.succeeded)
+        self.assertEqual([r[0] for r in result.rows], [BASE])
+        self.assertEqual(fetch(job.end_ms).status, FetchStatus.SUCCESS_EMPTY)
+        result = fetch(BASE, job.end_ms, job.end_ms + STEP)
+        with self.assertRaises(KlineValidationError):
+            validate_raw_kline_rows(result.rows, symbol=job.symbol, interval=job.interval,
+                                    start_ms=job.start_ms, end_ms=job.end_ms,
+                                    require_full_window=True)
 
     def test_active_adapter_request_parameters_and_malformed_empty_distinction(self):
         cfg = load_config(CONFIG)
