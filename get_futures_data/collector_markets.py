@@ -19,6 +19,7 @@ class Market:
     settlement: str = "USDT"
     delisted: bool = False
     raw_listing: object = None  # compatibility with the legacy CSV metadata writer
+    opening_ms: int | None = None  # separate from the lifecycle identity timestamp
 
 
 def _records(value, exchange):
@@ -130,8 +131,16 @@ def mexc_markets(payload, *, strict=True):
         if state not in {0, 1, 2, 3, 4} or (state == 4 and not strict):
             continue
         listing = _listing(row.get("createTime"))
+        # An opening long after creation may be a relisting. Only use a
+        # nearby, valid opening as a conservative initial-trading hint.
+        try:
+            opening = _listing(row.get("openingTime"))
+        except DiscoveryError:
+            opening = None
+        if listing is None or opening is None or not 0 < opening - listing <= 86400000:
+            opening = None
         markets.append(Market(symbol, symbol, listing, delisted=state in {1, 2, 3},
-                              raw_listing=listing))
+                              raw_listing=listing, opening_ms=opening))
     return _unique(markets)
 
 

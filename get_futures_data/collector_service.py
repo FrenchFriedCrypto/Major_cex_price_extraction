@@ -28,6 +28,7 @@ from futures_rate_limit import (
 
 
 LOG = logging.getLogger("futures-collector")
+EMPTY_LOG_INTERVAL_MS = 60000
 
 
 class ExchangeWorkerPool:
@@ -85,15 +86,44 @@ class ContinuousCollector:
         self.pending = {}  # series key -> (job, future)
         self.five_minute_streak = dict.fromkeys(config.exchanges, 0)
         self.heartbeat_due = 0
+        self.empty_log = {}  # (exchange, interval, kind) -> (window start, suppressed count)
         self._monthly_guard_checked_at = None
         self._monthly_guard_value = True
 
     def _failure(self, job, failure, message, now, *, returned_opens=None):
+        refresh_candidate = (failure == "empty" and job.exchange == "mexc"
+                             and job.kind == "live" and job.interval == "5m")
+        prior = self.registry.db.execute(
+            "SELECT live_failures,last_result FROM candle_series WHERE market_id=? AND interval=?",
+            job.series_key,
+        ).fetchone() if refresh_candidate else None
         self.planner.record_failure(job, now, failure, message, returned_opens=returned_opens)
+        if (prior is not None and prior["live_failures"] >= 2 and prior["last_result"] == "empty"
+                and self.planner.current_market(job) is not None
+                and self.registry.request_early_refresh(job.exchange, now)):
+            LOG.info("market_refresh_requested exchange=%s reason=repeated_empty_live symbol=%s",
+                     job.exchange, job.symbol)
+        if failure == "empty":
+            self._flush_empty_logs(now)
+            category = (job.exchange, job.interval, job.kind)
+            if category in self.empty_log:
+                started, count = self.empty_log[category]
+                self.empty_log[category] = (started, count + 1)
+                return
+            self.empty_log[category] = (now, 0)
         LOG.warning("candle_job_failed exchange=%s symbol=%s interval=%s kind=%s "
                     "start=%s end=%s result=%s error=%s",
                     job.exchange, job.symbol, job.interval, job.kind, job.start_ms, job.end_ms,
                     failure, str(message)[:200])
+
+    def _flush_empty_logs(self, now, *, force=False):
+        for category, (started, count) in list(self.empty_log.items()):
+            if force or now >= started + EMPTY_LOG_INTERVAL_MS:
+                if count:
+                    LOG.warning("candle_job_failed_summary exchange=%s interval=%s kind=%s "
+                                "result=empty additional_jobs=%s window_seconds=%s",
+                                *category, count, max(0, (now - started) // 1000))
+                del self.empty_log[category]
 
     def complete(self, job, result, now):
         if self.planner.current_market(job) is None:
@@ -220,6 +250,7 @@ class ContinuousCollector:
         return True
 
     def heartbeat(self, now, *, force=False, error=None):
+        self._flush_empty_logs(now, force=force)
         if not force and now < self.heartbeat_due:
             return
         self.heartbeat_due = now + 5000

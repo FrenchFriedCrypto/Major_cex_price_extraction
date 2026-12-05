@@ -98,13 +98,15 @@ def status(result):
 
 def python_result(c):
     if c["operation"]=="discovery" and c.get("pages"):
-        try:return {"status":"success","markets":[{k:v for k,v in asdict(m).items() if k!="raw_listing"} for m in discovery(c["exchange"],c["pages"])]}
+        # Compare the shared wire model; Python-only opening hints are tested
+        # separately in the production collector's discovery/coverage tests.
+        try:return {"status":"success","markets":[{k:v for k,v in asdict(m).items() if k not in {"raw_listing","opening_ms"}} for m in discovery(c["exchange"],c["pages"])]}
         except Exception:return {"status":"terminal"}
     outcome,cool=transport(c)
     if c["operation"]=="transport":return dict(status=status(outcome),cooldown=max(cool,default=0))
     if c["operation"]=="discovery":
         if not outcome.succeeded:return {"status":status(outcome)}
-        try:return {"status":"success","markets":[{k:v for k,v in asdict(m).items() if k!="raw_listing"} for m in discovery(c["exchange"],[outcome.value])]}
+        try:return {"status":"success","markets":[{k:v for k,v in asdict(m).items() if k not in {"raw_listing","opening_ms"}} for m in discovery(c["exchange"],[outcome.value])]}
         except Exception:return {"status":"terminal"}
     ex=c["exchange"];m=importlib.import_module(f"01_futures_{ex}")
     hook,val=("request_bybit_kline",outcome) if ex=="bybit" else ("post_info",outcome.value if outcome.succeeded else None) if ex=="hyperliquid" else ("request_json_outcome",outcome)

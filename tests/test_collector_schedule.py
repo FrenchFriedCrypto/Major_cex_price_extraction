@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "get_futures_data"))
 
 from collector_adapters import ExchangeAdapter
 from collector_archive import ArchivePublisher
-from collector_archive_common import ArchiveError
+from collector_archive_common import ArchiveError, Partition, partition_coverage
 from collector_audit import IntegrityAuditor
 from collector_config import load_config
 from collector_health import collector_status
@@ -357,6 +357,196 @@ class SchedulingTests(unittest.TestCase):
             gap = svc.planner.gaps(mid, "5m")[0]
             self.assertEqual(gap.next_attempt_ms, self.now + delay * 1000)
             self.now = gap.next_attempt_ms
+
+    def test_adjacent_due_empty_repairs_batch_without_merging_retry_metadata(self):
+        mid = self.markets([Market("A", "A_USDT", listing_ms=BASE)], exchange="mexc")["A_USDT"]
+        self.config = replace(self.config, exchanges=("mexc",))
+        self.seed(mid, "A_USDT", BASE, BASE + STEP)
+        self.seed(mid, "A_USDT", BASE + 6 * STEP, BASE + 7 * STEP)
+        self.now = BASE + 7 * STEP + DELAY
+        svc = self.service()
+        svc.planner.sync(self.now)
+        for index in range(1, 6):
+            job = CandleJob("mexc", mid, "A", "A_USDT", "5m",
+                            BASE + index * STEP, BASE + (index + 1) * STEP, "repair")
+            svc.planner.record_failure(job, self.now + index * 1000, "empty", "missing")
+        gaps = svc.planner.gaps(mid, "5m")
+        self.assertEqual(len(gaps), 5)
+        # Only the first two are due; never cross a deferred gap.
+        due = gaps[1].next_attempt_ms
+        retry = svc.planner.next_background("mexc", due)
+        self.assertEqual((retry.start_ms, retry.end_ms), (BASE + STEP, BASE + 3 * STEP))
+        self.assertEqual(svc.planner.gaps(mid, "5m"), gaps)
+        self.assertFalse(svc.complete(retry, FetchResult.success([]), due))
+        updated = svc.planner.gaps(mid, "5m")
+        self.assertEqual(updated[0].attempts, 2)
+        self.assertEqual(updated[0].next_attempt_ms, due + 3600000)
+        self.assertEqual(updated[-3:], gaps[-3:])
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"),
+                         [(BASE, BASE + STEP), (BASE + 6 * STEP, BASE + 7 * STEP)])
+        # Three remaining due ranges fit the native cap; commit exactly those.
+        later = gaps[-1].next_attempt_ms
+        retry = svc.planner.next_background("mexc", later)
+        self.assertEqual((retry.start_ms, retry.end_ms), (BASE + 3 * STEP, BASE + 6 * STEP))
+        self.assertTrue(svc.complete(retry, success(retry), later))
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"),
+                         [(BASE, BASE + STEP), (BASE + 3 * STEP, BASE + 7 * STEP)])
+
+    def test_batched_partial_repair_keeps_verified_islands_and_individual_backoff(self):
+        mid = self.markets([Market("A", "A_USDT", listing_ms=BASE)], exchange="mexc")["A_USDT"]
+        self.config = replace(self.config, exchanges=("mexc",))
+        self.seed(mid, "A_USDT", BASE, BASE + STEP)
+        self.seed(mid, "A_USDT", BASE + 4 * STEP, BASE + 5 * STEP)
+        self.seed(mid, "A_USDT", BASE + 6 * STEP, BASE + 7 * STEP)
+        self.now = BASE + 7 * STEP + DELAY
+        svc = self.service()
+        svc.planner.sync(self.now)
+        svc.planner.batch_limit = lambda *_: 20
+        # Persist differing retry counts, with all these ranges now due.
+        for index, attempts in ((1, 2), (2, 1), (3, 1), (5, 1)):
+            job = CandleJob("mexc", mid, "A", "A_USDT", "5m",
+                            BASE + index * STEP, BASE + (index + 1) * STEP, "repair")
+            for attempt in range(attempts):
+                svc.planner.record_failure(job, self.now + index * 1000 + attempt,
+                                           "empty", "missing")
+        due = max(g.next_attempt_ms for g in svc.planner.gaps(mid, "5m"))
+        # The oldest eligible row is in the middle; extend in both directions
+        # but never bridge the verified candle at index four.
+        retry = svc.planner.next_background("mexc", due)
+        self.assertEqual((retry.start_ms, retry.end_ms), (BASE + STEP, BASE + 4 * STEP))
+        self.assertFalse(svc.complete(retry, FetchResult.success([candle(BASE + 2 * STEP)]), due))
+        gaps = svc.planner.gaps(mid, "5m")
+        self.assertEqual([(g.start_ms, g.attempts, g.failure_kind) for g in gaps],
+                         [(BASE + STEP, 3, "empty"), (BASE + 2 * STEP, 2, "partial"),
+                          (BASE + 3 * STEP, 2, "empty"), (BASE + 5 * STEP, 1, "empty")])
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"),
+                         [(BASE, BASE + STEP), (BASE + 4 * STEP, BASE + 5 * STEP),
+                          (BASE + 6 * STEP, BASE + 7 * STEP)])
+
+    def test_empty_repair_batch_respects_reserved_live_window(self):
+        self.config = replace(self.config, exchanges=("mexc",))
+        mid = self.markets([Market("A", "A_USDT", listing_ms=BASE)], exchange="mexc")["A_USDT"]
+        self.seed(mid, "A_USDT", BASE, BASE + STEP)
+        self.now = BASE + 6 * STEP + DELAY
+        svc = self.service()
+        svc.planner.batch_limit = lambda *_: 20
+        svc.planner.sync(self.now)
+        for index in range(1, 6):
+            job = CandleJob("mexc", mid, "A", "A_USDT", "5m",
+                            BASE + index * STEP, BASE + (index + 1) * STEP, "repair")
+            svc.planner.record_failure(job, self.now + index * 1000, "empty", "missing")
+        due = max(g.next_attempt_ms for g in svc.planner.gaps(mid, "5m"))
+        retry = svc.planner.next_background("mexc", due)
+        self.assertEqual((retry.start_ms, retry.end_ms), (BASE + STEP, BASE + 4 * STEP))
+        self.assertEqual(retry.end_ms, self.state(mid)["live_reserve_start_ms"])
+
+    def test_long_fragmented_empty_repair_uses_one_bounded_request(self):
+        self.config = replace(self.config, exchanges=("mexc",))
+        mid = self.markets([Market("A", "A_USDT", listing_ms=BASE)], exchange="mexc")["A_USDT"]
+        self.seed(mid, "A_USDT", BASE, BASE + STEP)
+        self.seed(mid, "A_USDT", BASE + 169 * STEP, BASE + 170 * STEP)
+        self.now = BASE + 170 * STEP + DELAY
+        svc = self.service()
+        svc.planner.batch_limit = lambda *_: 2000
+        svc.planner.sync(self.now)
+        for index in range(1, 169):
+            job = CandleJob("mexc", mid, "A", "A_USDT", "5m",
+                            BASE + index * STEP, BASE + (index + 1) * STEP, "repair")
+            svc.planner.record_failure(job, self.now + index * 1000, "empty", "missing")
+        gaps = svc.planner.gaps(mid, "5m")
+        self.assertEqual(len(gaps), 168)
+        due = max(g.next_attempt_ms for g in gaps)
+        retry = svc.planner.next_background("mexc", due)
+        self.assertEqual((retry.start_ms, retry.end_ms), (BASE + STEP, BASE + 169 * STEP))
+        self.assertFalse(svc.complete(retry, FetchResult.success([]), due))
+        self.assertEqual(svc.planner.gaps(mid, "5m")[0].attempts, 2)
+        self.assertIsNone(svc.planner.next_background("mexc", due))
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"),
+                         [(BASE, BASE + STEP), (BASE + 169 * STEP, BASE + 170 * STEP)])
+
+    def test_mexc_opening_hint_preserves_earlier_coverage_and_archive_expectations(self):
+        self.config = replace(self.config, exchanges=("mexc",))
+        a = Market("A", "A_USDT", listing_ms=BASE, opening_ms=BASE + 2 * STEP)
+        b = Market("B", "B_USDT", listing_ms=BASE, opening_ms=BASE + 2 * STEP)
+        self.now = BASE + 4 * STEP + DELAY
+        ids = self.markets([a, b], at=self.now, exchange="mexc")
+        self.seed(ids["B_USDT"], "B_USDT", BASE, BASE + STEP)
+        svc = self.service()
+        svc.planner.sync(self.now)
+        self.assertEqual(self.state(ids["A_USDT"])["planned_start_ms"], BASE + 2 * STEP)
+        self.assertEqual(self.state(ids["B_USDT"])["planned_start_ms"], BASE)
+        self.assertEqual(self.state(ids["A_USDT"])["first_verified_ms"], None)
+        report, _ = partition_coverage(self.registry.db, Partition("mexc", "5m", 2026, 11),
+                                       self.now, self.config)
+        self.assertEqual(report["known_expected_rows"], 6)
+        self.assertEqual(report["missing_known_rows"], 5)
+        self.assertEqual(report["verified_rows"], 1)
+        # A later opening change must not fork a lifecycle or move its bound forward.
+        self.markets([replace(a, opening_ms=BASE + 3 * STEP), b], at=self.now + 1000, exchange="mexc")
+        svc.planner.sync(self.now + 1000)
+        self.assertEqual(self.registry.active_markets("mexc")[0]["id"], ids["A_USDT"])
+        self.assertEqual(self.state(ids["A_USDT"])["planned_start_ms"], BASE + 2 * STEP)
+        # In-flight data from before a hint is accepted and restores the creation bound.
+        job = CandleJob("mexc", ids["A_USDT"], "A", "A_USDT", "5m", BASE, BASE + STEP, "backfill")
+        self.assertTrue(svc.complete(job, success(job), self.now + 1000))
+        self.assertEqual(self.state(ids["A_USDT"])["planned_start_ms"], BASE)
+        self.assertEqual(HotStore(self.registry).coverage(ids["A_USDT"], "5m"), [(BASE, BASE + STEP)])
+        # Hints remain separate from the listing identity across restarts.
+        self.registry.db.close()
+        self.registry = Registry(self.config.state_path)
+        svc = self.service()
+        svc.planner.sync(self.now + 1000)
+        self.assertEqual(self.state(ids["A_USDT"])["planned_start_ms"], BASE)
+        self.assertEqual(self.registry.active_markets("mexc")[0]["listing_ms"], BASE)
+
+    def test_opening_hint_contradicted_by_another_interval_is_not_used(self):
+        self.config = replace(self.config, exchanges=("mexc",), intervals=("5m", "4h"))
+        a = Market("A", "A_USDT", listing_ms=BASE, opening_ms=BASE + FOUR_HOURS + STEP)
+        self.now = BASE + 2 * FOUR_HOURS + DELAY
+        mid = self.markets([a], at=self.now, exchange="mexc")["A_USDT"]
+        self.seed(mid, "A_USDT", BASE, BASE + FOUR_HOURS, interval="4h")
+        svc = self.service()
+        svc.planner.sync(self.now)
+        self.assertEqual(self.state(mid)["planned_start_ms"], BASE)
+        self.assertEqual(self.state(mid, "4h")["planned_start_ms"], BASE)
+        report, _ = partition_coverage(self.registry.db, Partition("mexc", "5m", 2026, 11),
+                                       self.now, self.config)
+        self.assertEqual(report["known_expected_rows"], 96)
+
+    def test_empty_live_refresh_and_log_aggregation_preserve_all_failures(self):
+        self.config = replace(self.config, exchanges=("mexc",))
+        mid = self.markets([Market("A", "A_USDT", listing_ms=BASE)], exchange="mexc")["A_USDT"]
+        self.now = BASE + 3600000 + DELAY
+        svc = self.service()
+        svc.planner.sync(self.now)
+        with self.assertLogs("futures-collector", level="INFO") as logs:
+            for count in range(3):
+                job = svc.planner.next_live("mexc", self.now)
+                self.assertFalse(svc.complete(job, FetchResult.success([]), self.now))
+                self.now = self.state(mid)["live_next_attempt_ms"]
+            svc.heartbeat(self.now + 60000, force=True)
+        self.assertTrue(self.registry.is_refresh_due("mexc", self.now, self.config))
+        self.assertEqual(self.state(mid)["failed_jobs"], 3)
+        self.assertEqual(sum("candle_job_failed exchange=" in line for line in logs.output), 1)
+        self.assertTrue(any("additional_jobs=2" in line for line in logs.output))
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"), [])
+        self.assertEqual(self.registry.active_markets("mexc")[0]["status"], "active")
+
+    def test_hyperliquid_persistent_empty_live_retry_slows_without_hiding_gap(self):
+        self.config = replace(self.config, exchanges=("hyperliquid",))
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE)], exchange="hyperliquid")["AAA"]
+        svc = self.service()
+        svc.planner.sync(self.now)
+        for delay in (5000, 10000, 60000):
+            job = svc.planner.next_live("hyperliquid", self.now)
+            self.assertFalse(svc.complete(job, FetchResult.success([]), self.now))
+            self.assertEqual(self.state(mid)["live_next_attempt_ms"], self.now + delay)
+            self.now += delay
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"), [])
+        job = svc.planner.next_live("hyperliquid", self.now)
+        self.assertTrue(svc.complete(job, success(job), self.now))
+        self.assertEqual(self.state(mid)["live_failures"], 0)
+        self.assertEqual(self.state(mid)["live_next_attempt_ms"], 0)
 
     def test_documented_hyperliquid_retention_and_existing_older_history(self):
         self.config = replace(self.config, exchanges=("hyperliquid",))

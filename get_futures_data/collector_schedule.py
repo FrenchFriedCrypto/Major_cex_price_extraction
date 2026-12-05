@@ -15,6 +15,7 @@ from futures_common import (
     floor_to_candle_boundary, settled_candle_end_ms,
 )
 from futures_rate_limit import HYPERLIQUID_CANDLE_LIMIT
+from collector_state import valid_opening_hints
 
 
 HISTORICAL_EMPTY_AGE_MS = 24 * 60 * 60 * 1000
@@ -215,16 +216,18 @@ class SeriesPlanner:
             return ceil_to_candle_boundary(interval, market["first_seen_ms"])
         return ceil_to_candle_boundary(interval, self.options.history_start_ms)
 
-    def _sync_one(self, market, interval, now, target, reachable):
+    def _sync_one(self, market, interval, now, target, reachable, opening=None):
         market_id = market["id"]
         start = self._expected_start(market, interval)
         active = market["ended_ms"] is None
         if not active:
             target = min(target, settled_candle_end_ms(
                 interval, market["ended_ms"], settlement_delay_ms=self.config.settlement_delay_seconds * 1000))
-        end = max(start, target)
         coverage = self._coverage(market_id, interval)
         first, latest = (coverage[0][0], coverage[-1][1]) if coverage else (None, None)
+        if opening is not None:
+            start = floor_to_candle_boundary(interval, opening)
+        end = max(start, target)
         live_target = end if active and end > start else None
         stagger = (_offset((market["exchange"], market["native_id"], market["lifecycle"]),
                            self.options.four_hour_stagger_seconds) if interval == "4h" else 0)
@@ -264,12 +267,13 @@ class SeriesPlanner:
                 if self._synced.get(key) == fingerprint:
                     continue
                 with self.registry.transaction():
+                    openings = valid_opening_hints(self.db, exchange)
                     markets = self.db.execute(
                         """SELECT m.*, EXISTS(SELECT 1 FROM markets p WHERE p.exchange=m.exchange
                                AND p.symbol=m.symbol AND p.id<m.id) AS prior_symbol
                            FROM markets m WHERE m.exchange=?""", (exchange,)).fetchall()
                     for market in markets:
-                        self._sync_one(market, interval, now, target, reachable)
+                        self._sync_one(market, interval, now, target, reachable, openings.get(market["id"]))
                 self._synced[key] = fingerprint
 
     def revision_cadence(self, interval):
@@ -341,7 +345,43 @@ class SeriesPlanner:
             start = max(start, retreat(interval, end, limit))  # work back from verified recent history
         else:
             end = min(end, advance_candle_open_ms(start, interval, limit))
+            if row["failure_kind"] == "empty" and start < end:
+                start, end = self._coalesce_empty_repairs(row, now, start, end)
         return self._job(row, start, end, kind, row) if start < end else None
+
+    def _coalesce_empty_repairs(self, row, now, start, end):
+        """Batch adjacent due empty ranges without merging durable metadata."""
+        interval = row["interval"]
+        limit = self.batch_limit(row["exchange"], interval)
+        remaining = limit - count_candles(interval, start, end)
+        if remaining <= 0:
+            return start, end
+        upper = advance_candle_open_ms(end, interval, remaining)
+        if (row["live_target_ms"] is not None
+                and (row["last_verified_end_ms"] or -1) < row["live_target_ms"]):
+            upper = min(upper, row["live_reserve_start_ms"])
+        neighbors = self.db.execute(
+            """SELECT * FROM candle_gaps WHERE market_id=? AND interval=?
+               AND status='pending' AND kind='repair' AND failure_kind='empty'
+               AND next_attempt_ms<=? AND start_ms<? AND end_ms>?""",
+            (row["market_id"], interval, now, upper, retreat(interval, start, remaining)),
+        ).fetchall()
+        by_end = {g["end_ms"]: g for g in neighbors}
+        by_start = {g["start_ms"]: g for g in neighbors}
+        # Expand left, then right, only over contiguous still-due empty gaps.
+        while remaining and start in by_end:
+            gap = by_end[start]
+            count = min(remaining, gap["batch_limit"] or limit,
+                        count_candles(interval, gap["start_ms"], start))
+            start = retreat(interval, start, count)
+            remaining -= count
+        while remaining and end < upper and end in by_start:
+            gap = by_start[end]
+            count = min(remaining, gap["batch_limit"] or limit,
+                        count_candles(interval, end, min(gap["end_ms"], upper)))
+            end = advance_candle_open_ms(end, interval, count)
+            remaining -= count
+        return start, end
 
     def _next_revision(self, exchange, now, busy):
         filters, args = self._base_filter(exchange, busy)
@@ -394,8 +434,21 @@ class SeriesPlanner:
         key = job.series_key
         state = self.db.execute("SELECT * FROM candle_series WHERE market_id=? AND interval=?", key).fetchone()
         coverage = self._coverage(*key)
+        start = state["planned_start_ms"]
+        # An already-in-flight fetch may establish history preceding a new
+        # opening hint. Preserve the original creation boundary immediately.
+        if job.exchange == "mexc" and coverage[0][0] < start:
+            listing = self.db.execute("SELECT listing_ms FROM markets WHERE id=?", (job.market_id,)).fetchone()[0]
+            if listing is not None:
+                start = min(start, floor_to_candle_boundary(job.interval, listing))
+                self.db.execute("UPDATE candle_series SET planned_start_ms=? WHERE market_id=? AND interval=?",
+                                (start, *key))
+                # A contradicting candle invalidates the hint for all native
+                # intervals; refresh their plans on the next scheduler tick.
+                for interval in self.config.intervals:
+                    self._synced.pop((job.exchange, interval), None)
         old = self.gaps(*key)
-        new = reconcile_ranges(coverage, old, state["planned_start_ms"], state["planned_end_ms"],
+        new = reconcile_ranges(coverage, old, start, state["planned_end_ms"],
                                state["reachable_start_ms"], True)
         self._save_gaps(*key, old, new)
         self.db.execute(
@@ -447,7 +500,14 @@ class SeriesPlanner:
                    WHERE market_id=? AND interval=?""", (now, failure, message, *key))
             if job.kind == "live":
                 attempts = state["live_failures"] + 1
-                retry = now + self._retry_delay(attempts, failure, live=True, interval=job.interval)
+                delay = self._retry_delay(attempts, failure, live=True, interval=job.interval)
+                # Retain prompt initial retries, but avoid hammering a sparse
+                # Hyperliquid 5m series after repeated empty responses.
+                if (job.exchange == "hyperliquid" and job.interval == "5m" and failure == "empty"
+                        and state["last_result"] == "empty" and attempts >= 3):
+                    delay = max(delay, min(60000, INTERVAL_MS[job.interval],
+                                           self.options.retry_max_seconds * 1000))
+                retry = now + delay
                 self.db.execute(
                     """UPDATE candle_series SET live_failures=?,live_next_attempt_ms=?,
                        last_live_attempt_ms=?,last_live_attempt_end_ms=? WHERE market_id=? AND interval=?""",

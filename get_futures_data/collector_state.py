@@ -13,6 +13,10 @@ from pathlib import Path
 import sqlite3
 
 from collector_markets import Market, DiscoveryError
+from futures_common import floor_to_candle_boundary
+
+
+EARLY_REFRESH_COOLDOWN_MS = 3600000
 
 
 SCHEMA = """
@@ -54,6 +58,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS markets_current_native_id
     ON markets (exchange, native_id) WHERE ended_ms IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS markets_current_symbol
     ON markets (exchange, symbol) WHERE ended_ms IS NULL;
+-- Additive metadata: listing_ms still identifies the lifecycle.
+CREATE TABLE IF NOT EXISTS market_opening_hints (
+    market_id INTEGER PRIMARY KEY REFERENCES markets(id),
+    opening_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS candle_revision (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     revision INTEGER NOT NULL
@@ -234,6 +243,27 @@ def latest_refresh_due_ms(now_ms, timezone_info, refresh_time):
     return int(due.timestamp() * 1000)
 
 
+def valid_opening_hints(db, exchange):
+    """Use a nearby opening only when no verified interval contradicts it."""
+    if exchange != "mexc" or not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='market_opening_hints'"
+    ).fetchone():
+        return {}
+    hints = dict(db.execute(
+        """SELECT h.market_id,h.opening_ms FROM market_opening_hints h
+           JOIN markets m ON m.id=h.market_id WHERE m.exchange=?""", (exchange,)))
+    if hints:
+        for market_id, interval, first in db.execute(
+            """SELECT h.market_id,c.interval,MIN(c.start_ms)
+               FROM market_opening_hints h JOIN markets m ON m.id=h.market_id
+               JOIN verified_coverage c ON c.market_id=h.market_id
+               WHERE m.exchange=? GROUP BY h.market_id,c.interval""", (exchange,)):
+            opening = hints.get(market_id)
+            if opening is not None and first < floor_to_candle_boundary(interval, opening):
+                del hints[market_id]
+    return hints
+
+
 @dataclass(frozen=True)
 class RefreshResult:
     accepted: bool
@@ -293,9 +323,19 @@ class Registry:
         state = self.discovery_state(exchange)
         if now_ms < state["next_attempt_ms"]:
             return False
-        return (state["last_success_ms"] is None or state["last_error"] is not None
+        return (state["next_attempt_ms"] > 0 or state["last_success_ms"] is None or state["last_error"] is not None
                 or state["last_success_ms"] < latest_refresh_due_ms(
                     now_ms, config.timezone, config.refresh_time))
+
+    def request_early_refresh(self, exchange, now_ms):
+        """Persist an extra refresh request without bypassing retry cooldowns."""
+        state = self.discovery_state(exchange)
+        if (state["next_attempt_ms"] or state["last_attempt_ms"] is None
+                or now_ms - state["last_attempt_ms"] < EARLY_REFRESH_COOLDOWN_MS):
+            return False
+        self.db.execute("UPDATE discovery SET next_attempt_ms=? WHERE exchange=?",
+                        (now_ms, exchange))
+        return True
 
     def active_markets(self, exchange):
         """Suspect (once-missing) instruments remain eligible for collection."""
@@ -347,17 +387,30 @@ class Registry:
                 (market.symbol, market.product, market.settlement, market.listing_ms,
                  now_ms, version, previous["id"]),
             )
+            self._record_opening_hint(exchange, market, previous["id"], now_ms)
             return
         if previous is not None and previous["ended_ms"] is None:
             self._end_market(previous["id"], version, now_ms)
         lifecycle = 1 if previous is None else previous["lifecycle"] + 1
-        self.db.execute(
+        cursor = self.db.execute(
             """INSERT INTO markets(exchange,native_id,lifecycle,symbol,product,settlement,
                listing_ms,first_seen_ms,last_seen_ms,status,snapshot_version)
                VALUES (?,?,?,?,?,?,?,?,?,'active',?)""",
             (exchange, market.native_id, lifecycle, market.symbol, market.product,
              market.settlement, market.listing_ms, now_ms, now_ms, version),
         )
+        self._record_opening_hint(exchange, market, cursor.lastrowid, now_ms)
+
+    def _record_opening_hint(self, exchange, market, market_id, now_ms):
+        if (exchange != "mexc" or market.listing_ms is None or market.opening_ms is None
+                or not 0 < market.opening_ms - market.listing_ms <= 86400000
+                or market.opening_ms > now_ms):
+            return
+        # A later correction must not silently exclude additional history.
+        self.db.execute(
+            """INSERT INTO market_opening_hints VALUES (?,?)
+               ON CONFLICT(market_id) DO UPDATE SET opening_ms=MIN(opening_ms,excluded.opening_ms)""",
+            (market_id, market.opening_ms))
 
     def _resolve_legacy_identities(self, exchange, incoming):
         """Keep imported archive keys stable when actual provider IDs first appear.
@@ -462,6 +515,7 @@ class Registry:
                     self._activate(exchange, market, previous, version, now_ms)
 
             reported = {m.native_id for m in markets}
+            needs_confirmation = False
             for old in self.active_markets(exchange):
                 if old["native_id"] in reported:
                     continue
@@ -469,6 +523,7 @@ class Registry:
                 if count >= 2:
                     self._end_market(old["id"], version, now_ms, missing_count=count)
                 else:
+                    needs_confirmation = True
                     self.db.execute(
                         "UPDATE markets SET status='suspect', missing_count=?, snapshot_version=? WHERE id=?",
                         (count, version, old["id"]),
@@ -476,8 +531,8 @@ class Registry:
             self._ensure_discovery_row(exchange)
             self.db.execute(
                 """UPDATE discovery SET version=?, last_success_ms=?, last_attempt_ms=?,
-                   next_attempt_ms=0, last_error=NULL, pending_fingerprint=NULL WHERE exchange=?""",
-                (version, now_ms, now_ms, exchange),
+                     next_attempt_ms=?, last_error=NULL, pending_fingerprint=NULL WHERE exchange=?""",
+                (version, now_ms, now_ms, now_ms + retry_ms if needs_confirmation else 0, exchange),
             )
             self.db.execute("INSERT INTO market_snapshots VALUES (?,?,?,?,?)",
                             (exchange, version, now_ms, len(active), fingerprint))

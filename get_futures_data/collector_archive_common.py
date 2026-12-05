@@ -17,6 +17,7 @@ from futures_common import (
     INTERVAL_MS, ceil_to_candle_boundary, floor_to_candle_boundary,
     settled_candle_end_ms,
 )
+from collector_state import valid_opening_hints
 
 
 class ArchiveError(RuntimeError):
@@ -270,6 +271,7 @@ def partition_coverage(db, partition, now_ms, config):
                                     settlement_delay_ms=config.settlement_delay_seconds * 1000)
     expected_end = max(start, min(end, settled))
     markets = db.execute("SELECT * FROM markets WHERE exchange=?", (partition.exchange,)).fetchall()
+    openings = valid_opening_hints(db, partition.exchange)
     ranges = {}
     rows = db.execute(
         """SELECT m.native_id,m.lifecycle,c.start_ms,c.end_ms
@@ -296,7 +298,7 @@ def partition_coverage(db, partition, now_ms, config):
     known_expected, missing, uncertain, gaps = 0, 0, 0, 0
     for m in markets:
         spans = ranges.get((m["native_id"], m["lifecycle"]), ())
-        listing = m["listing_ms"]
+        listing = openings.get(m["id"], m["listing_ms"])
         ended = m["ended_ms"]
         # Ended time is an observation, not necessarily the actual last
         # candle. A month containing that boundary remains explicitly partial.

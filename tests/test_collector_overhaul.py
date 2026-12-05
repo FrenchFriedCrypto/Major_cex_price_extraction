@@ -16,7 +16,7 @@ from collector_markets import (
     Market, DiscoveryError, fetch_bybit_instruments, bybit_markets,
     mexc_markets, bitget_markets,
 )
-from collector_state import Registry, latest_refresh_due_ms
+from collector_state import Registry, latest_refresh_due_ms, valid_opening_hints
 from collector_storage import HotStore
 from futures_collector import DiscoveryScheduler, main
 from futures_common import FetchResult, FetchWindowError, KlineValidationError, request_json_result
@@ -130,6 +130,18 @@ class DiscoveryTests(unittest.TestCase):
             ("ACTIVE_USDT", False), ("OLD_USDT", True), ("PAUSED_USDT", False)
         ])
 
+    def test_mexc_opening_hint_preserves_creation_identity(self):
+        base = {"symbol": "A_USDT", "quoteCoin": "USDT", "settleCoin": "USDT",
+                "state": 0, "createTime": BASE}
+        for opening, expected in ((BASE + STEP, BASE + STEP), (0, None),
+                                  (BASE - STEP, None), (BASE + 2 * 86400000, None),
+                                  ("invalid", None)):
+            with self.subTest(opening=opening):
+                result = mexc_markets({"success": True, "data": [dict(base, openingTime=opening)]})[0]
+                self.assertEqual(result.listing_ms, BASE)
+                self.assertEqual(result.raw_listing, BASE)
+                self.assertEqual(result.opening_ms, expected)
+
 
 class RegistryTests(unittest.TestCase):
     def setUp(self):
@@ -160,6 +172,8 @@ class RegistryTests(unittest.TestCase):
         eth_id = next(m["id"] for m in self.registry.active_markets("bybit") if m["symbol"] == "ETH")
         self.snapshot([market("BTC")], BASE + 1000)
         self.assertEqual(self.registry.active_markets("bybit")[1]["status"], "suspect")
+        self.assertFalse(self.registry.is_refresh_due("bybit", BASE + 5999, self.config))
+        self.assertTrue(self.registry.is_refresh_due("bybit", BASE + 6000, self.config))
         self.registry.record_failure("bybit", BASE + 2000, RETRY, "network error")
         self.assertEqual(len(self.registry.active_markets("bybit")), 2)
         self.assertEqual(self.registry.discovery_state("bybit")["version"], 2)
@@ -167,6 +181,52 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(len(self.registry.active_markets("bybit")), 1)
         self.assertEqual(self.registry.db.execute("SELECT status FROM markets WHERE id=?", (eth_id,)).fetchone()[0],
                          "delisted")
+
+    def test_early_refresh_is_durable_rate_limited_and_does_not_override_errors(self):
+        self.snapshot([market("BTC")], BASE, exchange="mexc")
+        self.assertFalse(self.registry.request_early_refresh("mexc", BASE + 3599999))
+        now = BASE + 3600000
+        self.assertTrue(self.registry.request_early_refresh("mexc", now))
+        self.assertFalse(self.registry.request_early_refresh("mexc", now + 1))
+        self.registry.db.close()
+        self.registry = Registry(self.config.state_path)
+        self.assertTrue(self.registry.is_refresh_due("mexc", now, self.config))
+        self.registry.record_failure("mexc", now, RETRY, "network error")
+        self.assertFalse(self.registry.request_early_refresh("mexc", now + 1))
+        self.assertFalse(self.registry.is_refresh_due("mexc", now + RETRY - 1, self.config))
+        self.assertTrue(self.registry.is_refresh_due("mexc", now + RETRY, self.config))
+        self.snapshot([market("BTC")], now + RETRY, exchange="mexc")
+        self.assertFalse(self.registry.is_refresh_due("mexc", now + RETRY + 1, self.config))
+
+    def test_prompt_confirmation_can_restore_temporarily_missing_market(self):
+        markets = [market("BTC"), market("ETH")]
+        self.snapshot(markets, BASE, exchange="mexc")
+        self.snapshot(markets[:1], BASE + 1000, exchange="mexc")
+        original = self.registry.active_markets("mexc")[1]["id"]
+        now = BASE + 1000 + RETRY
+        config = replace(self.config, exchanges=("mexc",))
+        scheduler = DiscoveryScheduler(config, self.registry, discover_fn=lambda _: markets,
+                                       clock=lambda: now)
+        self.assertEqual(scheduler.run(once=True), {"mexc": True})
+        restored = self.registry.active_markets("mexc")[1]
+        self.assertEqual((restored["id"], restored["status"], restored["missing_count"]),
+                         (original, "active", 0))
+        self.assertFalse(self.registry.is_refresh_due("mexc", now + 1, config))
+
+    def test_opening_hint_additive_schema_upgrade_preserves_existing_catalog(self):
+        self.snapshot([market("BTC", listing_ms=BASE)], BASE, exchange="mexc")
+        mid = self.registry.active_markets("mexc")[0]["id"]
+        self.registry.db.execute("DROP TABLE market_opening_hints")
+        self.registry.db.close()
+        with Registry(self.config.state_path, read_only=True) as old:
+            self.assertEqual(valid_opening_hints(old.db, "mexc"), {})
+        self.registry = Registry(self.config.state_path)
+        self.assertEqual(self.registry.active_markets("mexc")[0]["id"], mid)
+        self.snapshot([market("BTC", listing_ms=BASE, opening_ms=BASE + STEP)],
+                      BASE + 2 * STEP, exchange="mexc")
+        self.assertEqual(valid_opening_hints(self.registry.db, "mexc"), {mid: BASE + STEP})
+        self.assertEqual(self.registry.active_markets("mexc")[0]["listing_ms"], BASE)
+        self.assertEqual(self.registry.db.execute("PRAGMA user_version").fetchone()[0], 4)
 
     def test_suspicious_snapshot_requires_same_independent_confirmation(self):
         self.snapshot([market("BTC"), market("ETH"), market("SOL")], BASE)

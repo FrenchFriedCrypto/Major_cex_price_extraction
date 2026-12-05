@@ -228,6 +228,31 @@ subwindows are re-requested promptly, and missing subwindows back off as
 empty responses. No partial data is committed, no gap is declared verified or
 permanently unreachable based on an empty response, and retry metadata is
 persisted in the catalog. Existing progress is preserved on restart.
+
+In the Python service, repeated MEXC 5m live failures ending in empty
+responses can request a fresh full market snapshot, at most once per hour
+outside normal discovery/confirmation retries. A market missing from a
+valid snapshot remains suspect until another independently fetched valid
+snapshot confirms its absence; confirmation is scheduled after the configured
+discovery retry delay (rather than waiting for the next daily refresh).
+Adjacent due empty repair ranges can share a bounded API request without
+combining their durable retry histories or crossing verified/deferred ranges.
+The first empty warning per exchange/interval/job kind is logged immediately;
+additional empty jobs are counted in a minute summary. All job outcomes
+continue to be recorded in SQLite. Hyperliquid 5m live empty responses
+following repeated failures use a minimum 60-second retry delay (subject to
+the existing retry ceiling); the first attempts and other errors retain
+their existing policies.
+
+MEXC lifecycle identity still uses contract creation time. A reported
+opening time within 24 hours of creation and not in the future is recorded
+separately as an opening hint. Scheduling and archive expectations use the
+hint only where verified earlier candles do not contradict it; a relisting
+or a distant opening time is not assumed to be an initial listing. No
+verified coverage is removed. Opening hints use an additive SQLite table
+created automatically by the Python writer; older catalogs remain readable.
+The experimental Rust writer does not yet implement these Python-specific
+discovery, opening-hint and scheduling enhancements.
 Stop the collector gracefully before applying config changes. On Windows:
 
 ```powershell
