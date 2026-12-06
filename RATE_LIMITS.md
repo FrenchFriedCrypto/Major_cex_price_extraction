@@ -28,6 +28,11 @@ The Bybit service defaults to 4 requests/s (250 ms between starts in Python), be
 its 8 requests/s ceiling, following repeated API retCode 10006 responses.
 This is a conservative operational starting point, not a guarantee against
 throttling; monitor live lag and rate-limit retries before increasing it.
+Python workers share a persistent adaptive cooldown for Bybit 10006 and HTTP
+429 responses: repeated throttling escalates from 1 to up to 60 seconds
+locally, decaying after two throttle-free minutes. Longer provider
+`Retry-After` and `X-Bapi-Limit-Reset-Timestamp` delays take precedence,
+and the ten-minute service IP-ban cooldown is unchanged.
 Python spot/symbol Bybit and Bitget requests use the same on-disk limiter
 as Python futures requests. Python and Rust collectors have separate state
 directories; do not run both as independent collectors on the same IP.

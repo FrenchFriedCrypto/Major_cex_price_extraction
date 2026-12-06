@@ -253,6 +253,39 @@ verified coverage is removed. Opening hints use an additive SQLite table
 created automatically by the Python writer; older catalogs remain readable.
 The experimental Rust writer does not yet implement these Python-specific
 discovery, opening-hint and scheduling enhancements.
+
+The Python collector also calibrates MEXC 5m historical availability using
+BTC/ETH public candle requests. Approximately once per day it probes a
+bounded window starting 365 days ago, requiring the same strictly valid
+contiguous suffix on both controls and an empty older sample from both.
+If the observation expires, controls disagree, data is malformed, or
+older data is returned, collection fails open (no historical deferral).
+An inconclusive probe is retried after one hour. This is empirical evidence,
+not a documented permanent retention limit: only scheduling of pending 5m
+repair/backfill ranges is deferred; 4h, live jobs, archived coverage,
+listing timestamps, and persisted retry deadlines remain unchanged. The
+read-only `collector-status` reports `history_availability` and
+`availability_deferred` for each interval. The additive history-availability
+table is created automatically on writer startup.
+
+For historical responses containing invalid OHLC relationships, strictly
+validated timestamps and unambiguous rows can identify contiguous valid
+subwindows for independent re-fetch; corrupt and missing subranges remain
+pending and back off conservatively. Conflicting duplicates, off-grid rows
+or unrelated malformed fields cannot provide isolation hints. Neither the
+rejected batch nor repaired synthetic prices are ever committed. For Bybit
+5m leading gaps within two hours of a known launch and adjacent to verified
+history, repeated confirmed historical empties use the existing one-day
+historical-empty retry ceiling rather than repeated short retries.
+The gaps remain pending and a later full successful response can fill them.
+
+Bybit still uses its configured four requests/s service budget. Body
+retCode 10006 and HTTP 429 responses escalate the shared persisted cooldown
+from 1 to 2/4/8/16/32/60 seconds across symbols/workers, with the streak
+decaying after two throttle-free minutes. Longer Retry-After or provider
+reset timestamps are honored. Existing HTTP 403/IP cooldown protections
+remain in place. These additional scheduling and cooldown changes apply to
+the Python production service; the experimental Rust writer is not changed.
 Stop the collector gracefully before applying config changes. On Windows:
 
 ```powershell

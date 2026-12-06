@@ -25,7 +25,7 @@ from collector_markets import Market, hyperliquid_markets, DiscoveryError
 from collector_maintenance import ArchiveMaintenance, enqueue_snapshot_request, read_snapshot_response
 from collector_schedule import CandleJob, SeriesPlanner, documented_history_floor, response_spans, retreat
 from collector_service import ContinuousCollector, ExchangeWorkerPool
-from collector_state import Registry
+from collector_state import Registry, HISTORY_PROBE_INTERVAL_MS, history_availability
 from collector_storage import HotStore
 from futures_collector import DiscoveryScheduler
 from futures_common import (FetchResult, FetchStatus, RequestResult, RequestStatus,
@@ -302,6 +302,171 @@ class SchedulingTests(unittest.TestCase):
         gaps = svc.planner.gaps(mid, "5m")
         self.assertEqual([(g.start_ms, g.end_ms, g.failure_kind) for g in gaps],
                          [(job.start_ms, job.end_ms, "invalid")])
+
+    def test_invalid_ohlc_isolation_refetches_valid_runs_without_committing_original(self):
+        self.config = replace(self.config, exchanges=("mexc",))
+        mid = self.markets([Market("A", "A_USDT", listing_ms=BASE)], exchange="mexc")["A_USDT"]
+        self.seed(mid, "A_USDT", BASE + 7 * STEP, BASE + 8 * STEP)
+        self.now = BASE + 8 * STEP + DELAY
+        svc = self.service()
+        svc.planner.batch_limit = lambda *_: 10
+        svc.planner.sync(self.now)
+        job = svc.planner.next_background("mexc", self.now)
+        bad = candle(BASE + 2 * STEP, close=13)
+        self.assertFalse(svc.complete(job, FetchResult.success([
+            candle(BASE), candle(BASE + STEP), bad, candle(BASE + 3 * STEP),
+            candle(BASE + 5 * STEP), candle(BASE + 6 * STEP, close=13),
+        ]), self.now))
+        store = HotStore(self.registry)
+        self.assertEqual(store.coverage(mid, "5m"), [(BASE + 7 * STEP, BASE + 8 * STEP)])
+        gaps = svc.planner.gaps(mid, "5m")
+        self.assertEqual([(g.start_ms, g.end_ms, g.failure_kind) for g in gaps], [
+            (BASE, BASE + 2 * STEP, "partial"),
+            (BASE + 2 * STEP, BASE + 3 * STEP, "invalid_ohlc"),
+            (BASE + 3 * STEP, BASE + 4 * STEP, "partial"),
+            (BASE + 4 * STEP, BASE + 5 * STEP, "empty"),
+            (BASE + 5 * STEP, BASE + 6 * STEP, "partial"),
+            (BASE + 6 * STEP, BASE + 7 * STEP, "invalid_ohlc"),
+        ])
+        retry_at = self.now + 5000
+        for _ in range(3):
+            retry = svc.planner.next_background("mexc", retry_at)
+            self.assertTrue(svc.complete(retry, success(retry), retry_at))
+        self.assertIsNone(svc.planner.next_background("mexc", retry_at))
+        remaining = svc.planner.gaps(mid, "5m")
+        self.assertEqual([g.failure_kind for g in remaining], ["invalid_ohlc", "empty", "invalid_ohlc"])
+        self.assertTrue(all(g.status == "pending" and g.next_attempt_ms == self.now + 1800000
+                            for g in remaining))
+        self.assertEqual(self.registry.db.execute("SELECT COUNT(*) FROM hot_candles").fetchone()[0], 5)
+
+    def test_invalid_ohlc_with_ambiguous_conflict_never_provides_hints(self):
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE)])["AAA"]
+        svc = self.service()
+        svc.planner.sync(self.now)
+        job = CandleJob("bybit", mid, "A", "AAA", "5m", BASE, BASE + 2 * STEP, "backfill")
+        for rows in ([candle(BASE, close=13), candle(BASE), candle(BASE + STEP)],
+                     [candle(BASE, close=13), candle(BASE + STEP + 1)],
+                     [candle(BASE, close=13), candle(job.end_ms)]):
+            self.assertFalse(svc.complete(job, FetchResult.success(rows), self.now))
+            gaps = svc.planner.gaps(mid, "5m")
+            self.assertEqual([(g.start_ms, g.end_ms, g.failure_kind) for g in gaps],
+                             [(BASE, BASE + 2 * STEP, "invalid")])
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"), [])
+
+    def test_bybit_confirmed_launch_prefix_backs_off_and_can_recover(self):
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE + 1000)])["AAA"]
+        first = BASE + 6 * STEP
+        self.seed(mid, "AAA", first, first + STEP)
+        self.now = BASE + 3 * 86400000
+        svc = self.service()
+        svc.planner.sync(self.now)
+        job = CandleJob("bybit", mid, "A", "AAA", "5m", BASE, first, "backfill")
+        self.assertFalse(svc.complete(job, FetchResult.success([]), self.now))
+        gap = svc.planner.gaps(mid, "5m")[0]
+        self.assertEqual((gap.failure_kind, gap.next_attempt_ms), ("empty", self.now + 1800000))
+        now = gap.next_attempt_ms
+        self.assertFalse(svc.complete(job, FetchResult.success([]), now))
+        gap = svc.planner.gaps(mid, "5m")[0]
+        self.assertEqual((gap.failure_kind, gap.status, gap.next_attempt_ms),
+                         ("launch_empty", "pending", now + 86400000))
+        self.assertEqual(self.registry.active_markets("bybit")[0]["listing_ms"], BASE + 1000)
+        self.assertTrue(svc.complete(job, success(job), gap.next_attempt_ms))
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"), [(BASE, first + STEP)])
+
+    def test_bybit_long_leading_gap_is_not_classified_as_launch_empty(self):
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE)])["AAA"]
+        first = BASE + 3 * 3600000
+        self.seed(mid, "AAA", first, first + STEP)
+        self.now = BASE + 3 * 86400000
+        svc = self.service()
+        svc.planner.sync(self.now)
+        job = CandleJob("bybit", mid, "A", "AAA", "5m", BASE, BASE + STEP, "backfill")
+        for delay in (1800000, 3600000):
+            self.assertFalse(svc.complete(job, FetchResult.success([]), self.now))
+            gap = svc.planner.gaps(mid, "5m")[0]
+            self.assertEqual((gap.failure_kind, gap.next_attempt_ms), ("empty", self.now + delay))
+            self.now = gap.next_attempt_ms
+
+    def test_mexc_empirical_floor_only_defers_pending_gaps_and_expires(self):
+        self.config = replace(self.config, exchanges=("mexc",))
+        mid = self.markets([Market("A", "A_USDT", listing_ms=BASE)], exchange="mexc")["A_USDT"]
+        self.seed(mid, "A_USDT", BASE, BASE + STEP)
+        self.seed(mid, "A_USDT", BASE + 10 * STEP, BASE + 11 * STEP)
+        self.now = BASE + 11 * STEP + DELAY
+        svc = self.service()
+        svc.planner.sync(self.now)
+        before = svc.planner.gaps(mid, "5m")
+        floor = BASE + 5 * STEP
+        self.registry.record_history_probe(self.now, floor)
+        retry = svc.planner.next_background("mexc", self.now)
+        self.assertEqual((retry.start_ms, retry.end_ms), (floor, floor + 3 * STEP))
+        self.assertEqual(svc.planner.gaps(mid, "5m"), before)
+        self.assertTrue(svc.complete(retry, success(retry), self.now))
+        retry = svc.planner.next_background("mexc", self.now)
+        self.assertEqual((retry.start_ms, retry.end_ms), (floor + 3 * STEP, BASE + 10 * STEP))
+        self.assertTrue(svc.complete(retry, success(retry), self.now))
+        self.assertIsNone(svc.planner.next_background("mexc", self.now))
+        report = collector_status(self.config, self.registry, now=self.now)["exchanges"]["mexc"]["intervals"]["5m"]
+        self.assertEqual(report["availability_deferred"], {"ranges": 1, "candles": 4})
+        gaps = svc.planner.gaps(mid, "5m")
+        self.assertEqual((gaps[0].start_ms, gaps[0].end_ms, gaps[0].status, gaps[0].attempts),
+                         (BASE + STEP, floor, "pending", 0))
+        self.registry.db.close()
+        self.registry = Registry(self.config.state_path)
+        svc = self.service()
+        self.assertIsNone(svc.planner.next_background("mexc", self.now))
+        retry = svc.planner.next_background("mexc", self.now + HISTORY_PROBE_INTERVAL_MS)
+        self.assertEqual(retry.start_ms, BASE + STEP)
+        self.registry.record_history_probe(self.now + 1000, floor, "control failed")
+        self.assertIsNone(history_availability(self.registry.db, "mexc", "5m", self.now + 1000)["floor_ms"])
+        self.assertEqual(svc.planner.next_background("mexc", self.now + 1000).start_ms, BASE + STEP)
+
+    def test_availability_probe_is_bounded_background_work_and_never_commits_candles(self):
+        self.config = replace(self.config, exchanges=("mexc",))
+        mid = self.markets([Market("A", "A_USDT", listing_ms=BASE)], exchange="mexc")["A_USDT"]
+        self.seed(mid, "A_USDT", BASE + STEP, BASE + 2 * STEP)
+        svc = self.service()
+        svc.adapters["mexc"].probe_history = lambda _: (BASE + STEP, None)
+        svc.planner.sync(self.now)
+        network = DeferredNetwork()
+        svc.dispatch(network, self.now)
+        self.assertIsNotNone(svc.history_pending)
+        self.assertLessEqual(len(network.calls), self.config.scheduling.workers["mexc"])
+        svc.history_pending.set_result((BASE + STEP, None))
+        svc._harvest_history_probe(self.now)
+        self.assertIsNone(svc.history_pending)
+        self.assertEqual(svc.history_probe_due, self.now + HISTORY_PROBE_INTERVAL_MS)
+        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"), [(BASE + STEP, BASE + 2 * STEP)])
+
+    def test_mexc_availability_does_not_block_live_or_four_hour_history(self):
+        self.config = replace(self.config, exchanges=("mexc",), intervals=("5m", "4h"))
+        mid = self.markets([Market("A", "A_USDT", listing_ms=BASE)], exchange="mexc")["A_USDT"]
+        self.now = BASE + 3 * FOUR_HOURS + DELAY
+        self.seed(mid, "A_USDT", BASE + 2 * FOUR_HOURS, BASE + 3 * FOUR_HOURS, interval="4h")
+        svc = self.service()
+        svc.planner.sync(self.now)
+        self.registry.record_history_probe(self.now, BASE + 2 * FOUR_HOURS)
+        self.assertEqual(svc.planner.next_live("mexc", self.now).interval, "5m")
+        # Make the 5m worker busy: 4h backfills below the empirical 5m floor
+        # must still be selected and bounded normally.
+        job = svc.planner.next_background("mexc", self.now, ((mid, "5m"),))
+        self.assertEqual((job.interval, job.start_ms, job.end_ms),
+                         ("4h", BASE, BASE + 2 * FOUR_HOURS))
+        self.assertTrue(svc.complete(job, success(job), self.now))
+
+    def test_history_availability_additive_schema_and_invalid_boundaries_fail_open(self):
+        self.registry.db.execute("DROP TABLE history_availability")
+        self.registry.db.close()
+        with Registry(self.config.state_path, read_only=True) as old:
+            self.assertIsNone(history_availability(old.db, "mexc", "5m", self.now))
+        self.registry = Registry(self.config.state_path)
+        self.registry.record_history_probe(self.now, BASE + 1)
+        evidence = history_availability(self.registry.db, "mexc", "5m", self.now)
+        self.assertIsNone(evidence["floor_ms"])
+        self.assertIsNotNone(evidence["last_error"])
+        self.registry.record_history_probe(self.now, BASE)
+        self.assertIsNone(history_availability(self.registry.db, "mexc", "5m", self.now - 1000)["floor_ms"])
+        self.assertEqual(self.registry.db.execute("PRAGMA user_version").fetchone()[0], 4)
 
     def test_old_empty_gap_backs_off_durably_but_remains_pending(self):
         start = BASE - 3 * 86400000
@@ -811,6 +976,57 @@ class SchedulingTests(unittest.TestCase):
 
 
 class ExchangeAndRateTests(unittest.TestCase):
+    def test_mexc_history_calibration_requires_agreeing_valid_suffix_and_old_empty_controls(self):
+        adapter = ExchangeAdapter("mexc", load_config(CONFIG))
+        calls = []
+
+        def observed(job):
+            calls.append(job)
+            if len(calls) > 2:
+                return FetchResult.success([])
+            return FetchResult.success(candle(t) for t in range(
+                job.start_ms + 1000 * STEP, job.end_ms, STEP))
+
+        with patch.object(adapter, "fetch", side_effect=observed):
+            floor, error = adapter.probe_history(BASE)
+        self.assertIsNone(error)
+        self.assertEqual(floor, calls[0].start_ms + 1000 * STEP)
+        self.assertEqual([j.symbol for j in calls], ["BTC_USDT", "ETH_USDT", "BTC_USDT", "ETH_USDT"])
+        self.assertTrue(all(j.kind == "availability_probe" for j in calls))
+        self.assertLess(calls[2].end_ms, calls[0].start_ms)
+
+    def test_mexc_history_calibration_fails_open_on_disagreement_or_older_data(self):
+        adapter = ExchangeAdapter("mexc", load_config(CONFIG))
+        for case in ("disagreement", "old_rows", "invalid", "empty", "complete", "failure", "hole"):
+            with self.subTest(case=case):
+                calls = []
+
+                def response(job):
+                    calls.append(job)
+                    if case == "empty":
+                        return FetchResult.success([])
+                    if case == "failure":
+                        return FetchResult.retryable_failure("connection failed")
+                    if case == "complete":
+                        return success(job)
+                    if case == "invalid":
+                        return FetchResult.success([candle(job.start_ms, close=13)])
+                    if case == "hole":
+                        return FetchResult.success([candle(job.start_ms), candle(job.end_ms - STEP)])
+                    offset = 1000 + int(case == "disagreement" and job.symbol == "ETH_USDT")
+                    if len(calls) > 2 and case == "old_rows":
+                        return FetchResult.success([candle(job.start_ms)])
+                    return FetchResult.success(candle(t) for t in range(
+                        job.start_ms + offset * STEP, job.end_ms, STEP))
+
+                with patch.object(adapter, "fetch", side_effect=response):
+                    floor, error = adapter.probe_history(BASE)
+                self.assertIsNone(floor)
+                if case == "complete":
+                    self.assertIsNone(error)
+                else:
+                    self.assertIsNotNone(error)
+
     def test_opt_in_hyperliquid_native_metadata_and_half_open_request(self):
         payload = {"universe": [{"name": "kPEPE", "szDecimals": 0},
                                 {"name": "OLD", "szDecimals": 1, "isDelisted": True}]}

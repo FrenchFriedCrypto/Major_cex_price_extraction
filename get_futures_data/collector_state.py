@@ -17,6 +17,8 @@ from futures_common import floor_to_candle_boundary
 
 
 EARLY_REFRESH_COOLDOWN_MS = 3600000
+HISTORY_PROBE_INTERVAL_MS = 86400000
+HISTORY_PROBE_RETRY_MS = 3600000
 
 
 SCHEMA = """
@@ -62,6 +64,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS markets_current_symbol
 CREATE TABLE IF NOT EXISTS market_opening_hints (
     market_id INTEGER PRIMARY KEY REFERENCES markets(id),
     opening_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS history_availability (
+    exchange TEXT NOT NULL,
+    interval TEXT NOT NULL,
+    floor_ms INTEGER,
+    checked_ms INTEGER NOT NULL,
+    next_probe_ms INTEGER NOT NULL,
+    last_error TEXT,
+    PRIMARY KEY(exchange,interval)
 );
 CREATE TABLE IF NOT EXISTS candle_revision (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -264,6 +275,22 @@ def valid_opening_hints(db, exchange):
     return hints
 
 
+def history_availability(db, exchange, interval, now):
+    """Return empirical evidence only while a fresh observation is available."""
+    if exchange != "mexc" or interval != "5m" or not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_availability'"
+    ).fetchone():
+        return None
+    row = db.execute("SELECT * FROM history_availability WHERE exchange=? AND interval=?",
+                     (exchange, interval)).fetchone()
+    if row is None:
+        return None
+    evidence = dict(row)
+    if not evidence["checked_ms"] <= now < evidence["next_probe_ms"]:
+        evidence["floor_ms"] = None  # expired observations must fail open
+    return evidence
+
+
 @dataclass(frozen=True)
 class RefreshResult:
     accepted: bool
@@ -318,6 +345,20 @@ class Registry:
             "last_attempt_ms": None, "next_attempt_ms": 0, "last_error": None,
             "pending_fingerprint": None,
         }
+
+    def record_history_probe(self, now, floor, error=None):
+        """Store only a temporary scheduling hint, never verified coverage."""
+        if floor is not None and (type(floor) is not int or floor <= 0 or floor >= now
+                                  or floor_to_candle_boundary("5m", floor) != floor):
+            error = "invalid history availability boundary"
+        if error is not None:
+            floor = None
+        delay = HISTORY_PROBE_INTERVAL_MS if error is None else HISTORY_PROBE_RETRY_MS
+        self.db.execute(
+            """INSERT INTO history_availability VALUES ('mexc','5m',?,?,?,?)
+               ON CONFLICT(exchange,interval) DO UPDATE SET floor_ms=excluded.floor_ms,
+               checked_ms=excluded.checked_ms,next_probe_ms=excluded.next_probe_ms,last_error=excluded.last_error""",
+            (floor, now, now + delay, str(error)[:1000] if error is not None else None))
 
     def is_refresh_due(self, exchange, now_ms, config):
         state = self.discovery_state(exchange)

@@ -102,6 +102,7 @@ class RequestResult:
     value: object | None = None
     message: str = ""
     status_code: int | None = None
+    retry_after_seconds: float | None = None
 
     @property
     def succeeded(self) -> bool:
@@ -114,11 +115,13 @@ class RequestResult:
                 self.value,
                 self.message,
                 self.status_code,
+                self.retry_after_seconds,
             ) == (
                 other.status,
                 other.value,
                 other.message,
                 other.status_code,
+                other.retry_after_seconds,
             )
         return self.succeeded and self.value == other
 
@@ -321,6 +324,10 @@ class KlineValidationError(ValueError):
     """A provider response or stored candle violates the expected candle grid."""
 
 
+class OHLCRelationshipError(KlineValidationError):
+    """An otherwise numeric candle has inconsistent open/high/low/close values."""
+
+
 @contextmanager
 def interprocess_file_lock(
     target: str | Path,
@@ -511,7 +518,7 @@ def validate_raw_kline_rows(
         if volume < 0:
             raise KlineValidationError(f"negative volume for {symbol} {interval} at {open_ms}")
         if high < max(open_value, close, low) or low > min(open_value, close, high):
-            raise KlineValidationError(
+            raise OHLCRelationshipError(
                 f"invalid OHLC relationship for {symbol} {interval} at {open_ms}"
             )
 
@@ -542,6 +549,34 @@ def validate_raw_kline_rows(
         ]
         for open_ms in opens
     ]
+
+
+def isolate_invalid_ohlc(rows, *, symbol, interval, start_ms, end_ms):
+    """Scheduling hints only; reject ambiguous grids, duplicates or other errors.
+
+    Nothing returned by this function is eligible for storage. Every valid
+    subwindow must subsequently be independently fetched in full.
+    """
+    valid, invalid = {}, set()
+    for row in rows:
+        try:
+            canonical = validate_raw_kline_rows(
+                [row], symbol=symbol, interval=interval, start_ms=start_ms,
+                end_ms=end_ms, require_full_window=False,
+            )[0]
+        except OHLCRelationshipError:
+            open_ms = int(float(row[0]))  # grid and timestamp already validated
+            if open_ms in valid or open_ms in invalid:
+                return None
+            invalid.add(open_ms)
+            continue
+        except (KlineValidationError, TypeError, ValueError, OverflowError, IndexError):
+            return None
+        open_ms = int(float(row[0]))
+        if open_ms in invalid or (open_ms in valid and valid[open_ms] != canonical):
+            return None
+        valid[open_ms] = canonical
+    return (tuple(valid), tuple(invalid)) if invalid else None
 
 
 def print_retry(reason: str, attempt: int, delay_seconds: float, max_retries: int = MAX_RETRIES) -> None:
@@ -645,6 +680,18 @@ def _retry_after_seconds(
     return max(retry_at.timestamp() - wall_clock(), 0.0)
 
 
+def _bybit_retry_after_seconds(response, *, wall_clock):
+    retry_after = _retry_after_seconds(response, wall_clock=wall_clock)
+    headers = getattr(response, "headers", {}) or {}
+    try:
+        reset = float(headers.get("X-Bapi-Limit-Reset-Timestamp")) / 1000
+    except (TypeError, ValueError, OverflowError):
+        return retry_after
+    if not math.isfinite(reset):
+        return retry_after
+    return max(retry_after or 0.0, reset - wall_clock(), 0.0)
+
+
 def request_json_result(
     url: str,
     params: dict | None = None,
@@ -725,7 +772,9 @@ def request_json_result(
 
             if _is_retryable_status(response.status_code):
                 delay_seconds = retry_delay(attempt)
-                retry_after = _retry_after_seconds(response, wall_clock=wall_clock)
+                bybit_throttled = inferred_exchange == "bybit" and response.status_code == 429
+                retry_after = (_bybit_retry_after_seconds(response, wall_clock=wall_clock)
+                               if bybit_throttled else _retry_after_seconds(response, wall_clock=wall_clock))
                 if retry_after is not None:
                     delay_seconds = max(delay_seconds, retry_after)
                 bitget_throttled = inferred_exchange == "bitget" and response.status_code == 429
@@ -739,7 +788,10 @@ def request_json_result(
                     cooldown = delay_seconds if bitget_throttled or retry_after is None else retry_after
                     limiter = rate_limiter or (reservation.limiter if reservation is not None else None)
                     if limiter is not None:
-                        limiter.block_for(cooldown)
+                        if bybit_throttled and service_request_active():
+                            delay_seconds = limiter.register_throttle(delay_seconds)
+                        else:
+                            limiter.block_for(cooldown)
                     if endpoint_limiter is not None:
                         endpoint_limiter.block_for(cooldown)
                 last_failure_reason = _retryable_response_reason(url, response)
@@ -787,6 +839,9 @@ def request_json_result(
             RequestStatus.SUCCESS,
             value=payload,
             status_code=response.status_code,
+            retry_after_seconds=(_bybit_retry_after_seconds(response, wall_clock=wall_clock)
+                                 if inferred_exchange == "bybit" and isinstance(payload, dict)
+                                 and payload.get("retCode") == 10006 else None),
         )
 
     print(f"[ERROR] Failed to retrieve {url} after {max_retries} attempts. Last failure: {last_failure_reason}")

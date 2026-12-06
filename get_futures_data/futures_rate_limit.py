@@ -247,6 +247,28 @@ class CrossProcessRollingRateLimiter:
             current = self._valid_number(state.get("blocked_until"), default=0.0)
             state["blocked_until"] = max(current, now + seconds)
 
+    def register_throttle(self, minimum_seconds: float = 0.0) -> float:
+        """Persist an exchange-wide escalating cooldown, not per-symbol retries.
+
+        The streak decays after two minutes without a throttle event. A
+        provider reset/Retry-After may require a delay above the local cap.
+        """
+        with self._locked_state() as state:
+            now = self._clock()
+            state["events"] = self._prune_events(state.get("events", []), now)
+            last = self._valid_number(state.get("last_throttle"), default=-1.0)
+            previous = self._valid_number(state.get("throttle_streak"), default=0.0)
+            streak = (min(7, int(previous) + 1)
+                      if math.isfinite(previous) and previous >= 0 and 0 <= now - last < 120 else 1)
+            delay = max(float(minimum_seconds), min(60.0, 2.0 ** (streak - 1)))
+            current = self._valid_number(state.get("blocked_until"), default=0.0)
+            if not math.isfinite(current):
+                current = 0.0
+            state["last_throttle"] = now
+            state["throttle_streak"] = streak
+            state["blocked_until"] = max(current, now + delay)
+            return max(delay, state["blocked_until"] - now)
+
     def snapshot(self) -> list[tuple[float, int]]:
         with self._locked_state() as state:
             now = self._clock()

@@ -6,6 +6,7 @@ import shutil
 
 from collector_archive import ArchivePublisher
 from collector_schedule import count_candles
+from collector_state import history_availability
 from futures_common import settled_candle_end_ms, utc_now_ms
 from futures_rate_limit import RATE_LIMIT_STATE_DIR
 
@@ -24,9 +25,13 @@ def _rate_status(config, exchange, now):
         if not math.isfinite(blocked):
             raise ValueError("bad cooldown")
         result.update(used_weight=used, utilization=round(used / cap, 4), cooldown_seconds=blocked)
+        if exchange == "bybit":
+            last = float(value.get("last_throttle", -1))
+            streak = int(value.get("throttle_streak", 0))
+            result["throttle_streak"] = max(0, min(7, streak)) if 0 <= seconds - last < 120 else 0
     except FileNotFoundError:
         result["state"] = "not_observed"
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
         result["state"] = "unreadable"
     return result
 
@@ -55,6 +60,8 @@ def collector_status(config, registry, *, now=None):
         report["rate_budget"] = _rate_status(config, exchange, now)
         report["intervals"] = {}
         for interval in config.intervals:
+            evidence = history_availability(db, exchange, interval, now)
+            floor = evidence["floor_ms"] if evidence else None
             target = settled_candle_end_ms(interval, now,
                                            settlement_delay_ms=config.settlement_delay_seconds * 1000)
             active = db.execute(
@@ -69,6 +76,7 @@ def collector_status(config, registry, *, now=None):
                 ("repair", "backfill", "unreachable", "inactive")
             }
             deferred = 0
+            availability_deferred = {"ranges": 0, "candles": 0}
             for gap in db.execute(
                 """SELECT g.* FROM candle_gaps g JOIN markets m ON m.id=g.market_id
                    WHERE m.exchange=? AND g.interval=?""", (exchange, interval)):
@@ -76,6 +84,10 @@ def collector_status(config, registry, *, now=None):
                 gaps[key]["ranges"] += 1
                 gaps[key]["candles"] += count_candles(interval, gap["start_ms"], gap["end_ms"])
                 deferred += int(gap["status"] == "pending" and gap["next_attempt_ms"] > now)
+                if floor is not None and gap["status"] == "pending" and gap["start_ms"] < floor:
+                    availability_deferred["ranges"] += 1
+                    availability_deferred["candles"] += count_candles(
+                        interval, gap["start_ms"], min(gap["end_ms"], floor))
             report["intervals"][interval] = {
                 "active_series": len(active), "eligible_series": len(eligible),
                 "unscheduled_markets": max(0, report["markets"].get("active", 0)
@@ -97,6 +109,8 @@ def collector_status(config, registry, *, now=None):
                 "failed_jobs": sum(s["failed_jobs"] for s in active),
                 "live_retries_deferred": sum(s["live_next_attempt_ms"] > now for s in active),
                 "gap_ranges_deferred": deferred,
+                "history_availability": evidence,
+                "availability_deferred": availability_deferred,
                 "gaps": gaps,
             }
     return base

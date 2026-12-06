@@ -186,9 +186,11 @@ def request_bybit_kline(
         if not is_bybit_rate_limit_response(last_result.value):
             return last_result
 
-        delay_seconds = BYBIT_RATE_LIMIT_RETRY_SLEEP_SECONDS * attempt
+        delay_seconds = max(BYBIT_RATE_LIMIT_RETRY_SLEEP_SECONDS * attempt,
+                            last_result.retry_after_seconds or 0.0)
         if service_request_active():
-            (rate_limiter or get_exchange_rate_limiter(EXCHANGE)).block_for(delay_seconds)
+            delay_seconds = (rate_limiter or get_exchange_rate_limiter(EXCHANGE)).register_throttle(
+                delay_seconds)
         if attempt < BYBIT_MAX_RATE_LIMIT_RETRIES:
             print(
                 f"[RETRY] Bybit rate limit for {symbol}. Attempt "

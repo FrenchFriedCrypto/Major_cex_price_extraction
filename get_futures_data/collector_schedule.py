@@ -15,7 +15,7 @@ from futures_common import (
     floor_to_candle_boundary, settled_candle_end_ms,
 )
 from futures_rate_limit import HYPERLIQUID_CANDLE_LIMIT
-from collector_state import valid_opening_hints
+from collector_state import history_availability, valid_opening_hints
 
 
 HISTORICAL_EMPTY_AGE_MS = 24 * 60 * 60 * 1000
@@ -112,20 +112,25 @@ def missing_spans(coverage, start, end):
         yield cursor, end
 
 
-def response_spans(interval, start, end, returned_opens):
-    """Partition a validated partial window into observed and absent ranges."""
+def response_spans(interval, start, end, returned_opens, invalid_opens=()):
+    """Partition a window into observed, absent and isolated corrupt ranges."""
     spans = []
     cursor = start
-    for open_ms in sorted(set(returned_opens)):
+    labels = dict.fromkeys(returned_opens, True)
+    for open_ms in invalid_opens:
+        if open_ms in labels:
+            raise ValueError("conflicting partial response hint")
+        labels[open_ms] = "invalid_ohlc"
+    for open_ms, label in sorted(labels.items()):
         if not start <= open_ms < end or floor_to_candle_boundary(interval, open_ms) != open_ms:
             raise ValueError("partial response hint is outside the requested candle grid")
         if cursor < open_ms:
             spans.append((cursor, open_ms, False))
         next_open = advance_candle_open_ms(open_ms, interval, 1)
-        if spans and spans[-1][2] and spans[-1][1] == open_ms:
-            spans[-1] = (spans[-1][0], next_open, True)
+        if spans and spans[-1][2] == label and spans[-1][1] == open_ms:
+            spans[-1] = (spans[-1][0], next_open, label)
         else:
-            spans.append((open_ms, next_open, True))
+            spans.append((open_ms, next_open, label))
         cursor = next_open
     if cursor < end:
         spans.append((cursor, end, False))
@@ -322,6 +327,11 @@ class SeriesPlanner:
 
     def _next_gap(self, exchange, now, busy, kind):
         filters, args = self._base_filter(exchange, busy)
+        evidence = history_availability(self.db, exchange, "5m", now)
+        floor = evidence["floor_ms"] if evidence else None
+        if floor is not None:
+            filters += " AND (g.interval!='5m' OR g.end_ms>?)"
+            args.append(floor)
         row = self.db.execute(
             f"""SELECT g.*,s.live_target_ms,s.live_reserve_start_ms,s.last_verified_end_ms,
                 m.exchange,m.native_id,m.symbol
@@ -338,6 +348,9 @@ class SeriesPlanner:
             return None
         interval = row["interval"]
         start, end = row["start_ms"], row["end_ms"]
+        floor = floor if interval == "5m" else None
+        if floor is not None:
+            start = max(start, floor)
         if row["live_target_ms"] is not None and (row["last_verified_end_ms"] or -1) < row["live_target_ms"]:
             end = min(end, row["live_reserve_start_ms"])
         limit = min(self.batch_limit(exchange, interval), row["batch_limit"] or self.batch_limit(exchange, interval))
@@ -346,10 +359,10 @@ class SeriesPlanner:
         else:
             end = min(end, advance_candle_open_ms(start, interval, limit))
             if row["failure_kind"] == "empty" and start < end:
-                start, end = self._coalesce_empty_repairs(row, now, start, end)
+                start, end = self._coalesce_empty_repairs(row, now, start, end, floor=floor)
         return self._job(row, start, end, kind, row) if start < end else None
 
-    def _coalesce_empty_repairs(self, row, now, start, end):
+    def _coalesce_empty_repairs(self, row, now, start, end, *, floor=None):
         """Batch adjacent due empty ranges without merging durable metadata."""
         interval = row["interval"]
         limit = self.batch_limit(row["exchange"], interval)
@@ -369,10 +382,10 @@ class SeriesPlanner:
         by_end = {g["end_ms"]: g for g in neighbors}
         by_start = {g["start_ms"]: g for g in neighbors}
         # Expand left, then right, only over contiguous still-due empty gaps.
-        while remaining and start in by_end:
+        while remaining and start in by_end and (floor is None or start > floor):
             gap = by_end[start]
             count = min(remaining, gap["batch_limit"] or limit,
-                        count_candles(interval, gap["start_ms"], start))
+                        count_candles(interval, max(gap["start_ms"], floor or gap["start_ms"]), start))
             start = retreat(interval, start, count)
             remaining -= count
         while remaining and end < upper and end in by_start:
@@ -473,19 +486,21 @@ class SeriesPlanner:
     def _retry_delay(self, attempts, failure, *, live=False, interval=None, historical_empty=False):
         base = self.options.retry_base_seconds
         if not live:
-            if failure == "empty":
+            if failure in {"empty", "invalid_ohlc", "launch_empty"}:
                 base = self.options.empty_retry_seconds
             elif failure == "terminal":
                 base = self.options.terminal_retry_seconds
         ceiling = self.options.retry_max_seconds
-        if historical_empty and failure == "empty" and not live:
+        if historical_empty and failure in {"empty", "invalid_ohlc", "launch_empty"} and not live:
             ceiling = self.options.historical_empty_retry_max_seconds
+            if failure == "launch_empty":
+                return ceiling * 1000
         if live:
             ceiling = min(ceiling, max(base, INTERVAL_MS[interval] // 1000))
         delay = min(ceiling, base * 2 ** min(attempts - 1, 20))
         return int(max(1, min(ceiling, self.jitter(delay))) * 1000)
 
-    def record_failure(self, job, now, failure, message, *, returned_opens=None):
+    def record_failure(self, job, now, failure, message, *, returned_opens=None, invalid_opens=()):
         key = job.series_key
         message = str(message)[:1000]
         with self.registry.transaction():
@@ -525,8 +540,9 @@ class SeriesPlanner:
             old = self.gaps(*key)
             new = []
             historical = job.kind in {"backfill", "repair"}
-            partial_spans = (response_spans(job.interval, job.start_ms, job.end_ms, returned_opens)
-                             if historical and failure == "partial" and returned_opens is not None else None)
+            partial_spans = (response_spans(job.interval, job.start_ms, job.end_ms, returned_opens, invalid_opens)
+                             if historical and returned_opens is not None
+                             and (failure == "partial" or (failure == "invalid" and invalid_opens)) else None)
             for gap in old:
                 a, b = max(gap.start_ms, job.start_ms), min(gap.end_ms, job.end_ms)
                 if a >= b or gap.status != "pending":
@@ -548,26 +564,41 @@ class SeriesPlanner:
                         start, end = max(a, start), min(b, end)
                         if start >= end:
                             continue
-                        kind = "partial" if present else "empty"
-                        delay = self._retry_delay(1 if present else attempts, kind,
+                        kind = "partial" if present is True else ("invalid_ohlc" if present else "empty")
+                        delay = self._retry_delay(1 if present is True else attempts, kind,
                                                   historical_empty=end <= now - HISTORICAL_EMPTY_AGE_MS)
+                        error = (message if present is True else
+                                 "isolated invalid OHLC candle(s)" if present else
+                                 "no candles returned for this subrange of a partial response")
                         new.append(replace(gap, start_ms=start, end_ms=end, attempts=attempts,
                                            next_attempt_ms=now + delay,
                                            batch_limit=count_candles(job.interval, start, end),
                                            failure_kind=kind,
-                                           last_error=(message if present else
-                                                       "no candles returned for this subrange of a partial response")))
+                                           last_error=error))
                     if b < gap.end_ms:
                         new.append(replace(gap, start_ms=b))
                     continue
                 limit = gap.batch_limit
                 if failure == "partial":
                     limit = max(1, count_candles(job.interval, job.start_ms, job.end_ms) // 2)
+                gap_failure = failure
+                if (job.exchange == "bybit" and job.interval == "5m" and job.kind == "backfill"
+                        and failure == "empty" and gap.failure_kind in {"empty", "launch_empty"}
+                        and attempts >= 2 and market["listing_ms"] is not None
+                        and state["first_verified_ms"] is not None
+                        and b <= state["first_verified_ms"] <=
+                            floor_to_candle_boundary(job.interval, market["listing_ms"]) + 2 * 3600000
+                        and b <= now - HISTORICAL_EMPTY_AGE_MS):
+                    # Independently confirmed leading launch gaps stay pending,
+                    # with a longer retry interval but unchanged listing identity.
+                    gap_failure = "launch_empty"
+                if failure == "empty" and gap.failure_kind == "invalid_ohlc":
+                    gap_failure = "invalid_ohlc"
                 new.append(replace(gap, start_ms=a, end_ms=b, attempts=attempts,
                                    next_attempt_ms=now + self._retry_delay(
-                                       attempts, failure,
+                                       attempts, gap_failure,
                                        historical_empty=historical and b <= now - HISTORICAL_EMPTY_AGE_MS),
-                                   batch_limit=limit, failure_kind=failure, last_error=message))
+                                   batch_limit=limit, failure_kind=gap_failure, last_error=message))
                 if b < gap.end_ms:
                     new.append(replace(gap, start_ms=b))
             self._save_gaps(*key, old, _merge_adjacent(new))

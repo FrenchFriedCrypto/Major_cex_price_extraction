@@ -18,8 +18,10 @@ from collector_archive_common import check_free_space, Partition, month_from_ms,
 from collector_maintenance import ArchiveMaintenance
 from collector_schedule import SeriesPlanner, retreat
 from collector_storage import HotStore
+from collector_state import history_availability
 from futures_common import (
-    FetchResult, FetchStatus, KlineValidationError, pooled_http_session,
+    FetchResult, FetchStatus, KlineValidationError, OHLCRelationshipError,
+    isolate_invalid_ohlc, pooled_http_session,
     utc_now_ms, validate_raw_kline_rows,
 )
 from futures_rate_limit import (
@@ -84,20 +86,24 @@ class ContinuousCollector:
         self.store = HotStore(registry)
         self.archive = archive or ArchiveMaintenance(config, registry, clock=clock)
         self.pending = {}  # series key -> (job, future)
+        self.history_pending = None
+        evidence = history_availability(registry.db, "mexc", "5m", self.clock())
+        self.history_probe_due = evidence["next_probe_ms"] if evidence else 0
         self.five_minute_streak = dict.fromkeys(config.exchanges, 0)
         self.heartbeat_due = 0
         self.empty_log = {}  # (exchange, interval, kind) -> (window start, suppressed count)
         self._monthly_guard_checked_at = None
         self._monthly_guard_value = True
 
-    def _failure(self, job, failure, message, now, *, returned_opens=None):
+    def _failure(self, job, failure, message, now, *, returned_opens=None, invalid_opens=()):
         refresh_candidate = (failure == "empty" and job.exchange == "mexc"
                              and job.kind == "live" and job.interval == "5m")
         prior = self.registry.db.execute(
             "SELECT live_failures,last_result FROM candle_series WHERE market_id=? AND interval=?",
             job.series_key,
         ).fetchone() if refresh_candidate else None
-        self.planner.record_failure(job, now, failure, message, returned_opens=returned_opens)
+        self.planner.record_failure(job, now, failure, message,
+                                    returned_opens=returned_opens, invalid_opens=invalid_opens)
         if (prior is not None and prior["live_failures"] >= 2 and prior["last_result"] == "empty"
                 and self.planner.current_market(job) is not None
                 and self.registry.request_early_refresh(job.exchange, now)):
@@ -149,6 +155,7 @@ class ContinuousCollector:
             # A valid but incomplete response is a scheduling hint, not
             # verified coverage. NEVER commit its partial rows.
             returned_opens = None
+            invalid_opens = ()
             try:
                 validate_raw_kline_rows(
                     result.rows, symbol=job.symbol, interval=job.interval,
@@ -159,7 +166,15 @@ class ContinuousCollector:
                     returned_opens = tuple(int(float(row[0])) for row in result.rows)
             except (KlineValidationError, TypeError, ValueError, OverflowError):
                 failure = "invalid"
-            self._failure(job, failure, str(exc), now, returned_opens=returned_opens)
+                if isinstance(exc, OHLCRelationshipError) and job.kind in {"repair", "backfill"}:
+                    hints = isolate_invalid_ohlc(
+                        result.rows, symbol=job.symbol, interval=job.interval,
+                        start_ms=job.start_ms, end_ms=job.end_ms,
+                    )
+                    if hints is not None:
+                        returned_opens, invalid_opens = hints
+            self._failure(job, failure, str(exc), now,
+                          returned_opens=returned_opens, invalid_opens=invalid_opens)
             return False
         # SQLite errors or planner callback errors are fatal writer failures,
         # not retriable provider errors. The transaction rolls back as a unit.
@@ -192,17 +207,37 @@ class ContinuousCollector:
     def inflight(self, exchange):
         return [job for job, _ in self.pending.values() if job.exchange == exchange]
 
+    def _harvest_history_probe(self, now):
+        future = self.history_pending
+        if future is None or not future.done():
+            return
+        self.history_pending = None
+        if future.cancelled():
+            return
+        try:
+            floor, error = future.result()
+        except RequestCancelled:
+            return
+        except Exception as exc:
+            floor, error = None, str(exc)
+        self.registry.record_history_probe(now, floor, error)
+        evidence = history_availability(self.registry.db, "mexc", "5m", now)
+        self.history_probe_due = evidence["next_probe_ms"]
+        LOG.info("history_availability exchange=mexc interval=5m floor_ms=%s error=%s",
+                 evidence["floor_ms"], evidence["last_error"])
+
     def dispatch(self, network, now):
         for exchange in self.config.exchanges:
             workers = self.options.workers[exchange]
             inflight = self.inflight(exchange)
-            occupied = len(inflight) + int(exchange in self.discovery.pending)
+            probing = exchange == "mexc" and self.history_pending is not None
+            occupied = len(inflight) + int(exchange in self.discovery.pending) + int(probing)
             if occupied < workers:
                 if self.discovery.submit_exchange(
                     exchange, lambda fn, *args, ex=exchange: network.submit(ex, fn, *args)
                 ):
                     occupied += 1
-            background = sum(job.kind != "live" for job in inflight)
+            background = sum(job.kind != "live" for job in inflight) + int(probing)
             background_cap = min(self.options.background_worker_limit, max(1, workers - 1))
             while occupied < workers:
                 busy = tuple(self.pending)
@@ -213,6 +248,15 @@ class ContinuousCollector:
                     job = self.planner.next_live(exchange, now, busy, overdue_four_hour=True)
                 if job is None:
                     job = self.planner.next_live(exchange, now, busy)
+                if (job is None and background < background_cap and exchange == "mexc"
+                        and "5m" in self.config.intervals and self.history_pending is None
+                        and (self.options.repair_enabled or self.options.backfill_enabled)
+                        and now >= self.history_probe_due
+                        and hasattr(self.adapters[exchange], "probe_history")):
+                    self.history_pending = network.submit(exchange, self.adapters[exchange].probe_history, now)
+                    occupied += 1
+                    background += 1
+                    continue
                 if job is None and background < background_cap:
                     job = self.planner.next_background(exchange, now, busy)
                 if job is None:
@@ -263,6 +307,7 @@ class ContinuousCollector:
                 "backfill": sum(j.kind == "backfill" for j in jobs),
                 "revision": sum(j.kind == "revision" for j in jobs),
                 "discovery": int(ex in self.discovery.pending),
+                "availability_probe": int(ex == "mexc" and self.history_pending is not None),
             }
         rss = None
         if os.name != "nt":
@@ -278,6 +323,7 @@ class ContinuousCollector:
     def tick(self, network, archive_executor, *, stopping=False):
         now = self.clock()
         self.discovery.harvest(stopping=stopping)
+        self._harvest_history_probe(now)
         self.planner.sync(now)
         self.harvest(now, stopping=stopping)
         if not stopping:
@@ -301,12 +347,13 @@ class ContinuousCollector:
         try:
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="archive") as archive_executor:
                 try:
-                    while (not stop.is_set() or self.pending or self.discovery.pending or self.archive.busy):
+                    while (not stop.is_set() or self.pending or self.discovery.pending or self.history_pending
+                           or self.archive.busy):
                         if not stop.is_set() and self.clock() >= self.heartbeat_due:
                             check_free_space(self.config)
                         self.tick(network, archive_executor, stopping=stop.is_set())
                         if stop.is_set():
-                            if self.pending or self.discovery.pending or self.archive.busy:
+                            if self.pending or self.discovery.pending or self.history_pending or self.archive.busy:
                                 threading.Event().wait(delay)
                         else:
                             stop.wait(delay)
