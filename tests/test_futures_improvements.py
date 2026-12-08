@@ -128,16 +128,16 @@ class SharedRateLimiterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT / "tests") as temp_dir:
             clock = FakeClock()
             path = Path(temp_dir) / "bitget.json"
-            first, second = [frl.CrossProcessRollingRateLimiter(
+            first, second, third = [frl.CrossProcessRollingRateLimiter(
                 path, 4, 1, clock=clock.time, sleeper=clock.sleep, min_interval_seconds=0.25,
-            ) for _ in range(2)]
+            ) for _ in range(3)]
             starts = []
-            for worker in (first, second, first, second, first):
+            for worker in (first, second, third, first, second):
                 worker.acquire()
                 starts.append(clock.now)
             self.assertEqual(starts, [0, 0.25, 0.5, 0.75, 1.0])
             first.block_for(30)
-            second.acquire()
+            third.acquire()
             self.assertEqual(clock.now, 31.0)
             first.acquire()
             self.assertEqual(clock.now, 31.25)

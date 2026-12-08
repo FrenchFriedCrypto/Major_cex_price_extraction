@@ -46,7 +46,7 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.exchanges, ("bybit", "mexc", "bitget", "hyperliquid"))
             self.assertEqual(config.intervals, ("5m", "4h"))
             self.assertEqual(config.settlement_delay_seconds, 30)
-            self.assertEqual(config.scheduling.workers["bitget"], 2)
+            self.assertEqual(config.scheduling.workers["bitget"], 3)
             self.assertEqual(config.scheduling.rate_budgets["bybit"], 4)
             self.assertEqual(config.scheduling.rate_budgets["bitget"], 4)
             self.assertEqual(config.scheduling.historical_empty_retry_max_seconds, 86400)
@@ -69,7 +69,7 @@ class ConfigTests(unittest.TestCase):
             path.write_text('[collector]\nexchanges=["bitget"]\n[storage]\ndata_directory="data"\n',
                             encoding="utf-8")
             config = load_config(path)
-            self.assertEqual(config.scheduling.workers["bitget"], 2)
+            self.assertEqual(config.scheduling.workers["bitget"], 3)
             self.assertEqual(config.scheduling.rate_budgets["bybit"], 4)
             self.assertEqual(config.scheduling.rate_budgets["bitget"], 4)
 

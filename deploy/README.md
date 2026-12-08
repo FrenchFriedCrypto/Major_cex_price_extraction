@@ -214,7 +214,8 @@ allow time before interpreting startup lag. Confirm each enabled exchange has
 accepted discovery, actual native 5m and 4h candles, and successful requests;
 review request/cooldown counters, persistent gaps and latest candle lag. Do not
 compensate for failed connectivity by increasing the rate limits. For Bitget,
-the Python collector defaults to four requests per second and two workers,
+the Python collector defaults to four requests per second shared by three workers
+(up to two background jobs, retaining a slot for live collection),
 with evenly spaced request starts shared by workers/processes and a shared
 30/60/120-second cooldown on consecutive HTTP 429 responses
 (longer `Retry-After` values are honored). If throttling persists, check for

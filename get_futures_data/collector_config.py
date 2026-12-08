@@ -16,7 +16,7 @@ NATIVE_INTERVALS = {
     "hyperliquid": frozenset(("5m", "15m", "30m", "1h", "2h", "4h", "8h", "12h", "1d", "3d", "1w", "1M")),
 }
 
-DEFAULT_WORKERS = {"bybit": 4, "mexc": 3, "bitget": 2, "hyperliquid": 2}
+DEFAULT_WORKERS = {"bybit": 4, "mexc": 3, "bitget": 3, "hyperliquid": 2}
 MAX_RATE_BUDGETS = {"bybit": 8, "mexc": 8, "bitget": 8, "hyperliquid": 1020}
 DEFAULT_RATE_BUDGETS = {**MAX_RATE_BUDGETS, "bybit": 4, "bitget": 4}
 MAX_BATCH_CANDLES = {"bybit": 1000, "mexc": 2000, "bitget": 200, "hyperliquid": 5000}

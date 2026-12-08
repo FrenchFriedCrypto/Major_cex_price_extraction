@@ -34,7 +34,9 @@ locally, decaying after two throttle-free minutes. Longer provider
 `Retry-After` and `X-Bapi-Limit-Reset-Timestamp` delays take precedence,
 and the ten-minute service IP-ban cooldown is unchanged.
 Python spot/symbol Bybit and Bitget requests use the same on-disk limiter
-as Python futures requests. Python and Rust collectors have separate state
+as Python futures requests. Bitget's three Python service workers share
+four requests/s (250 ms between starts); parallel background jobs do not
+increase the request budget. Python and Rust collectors have separate state
 directories; do not run both as independent collectors on the same IP.
 
 ## Legacy spot and reconciliation

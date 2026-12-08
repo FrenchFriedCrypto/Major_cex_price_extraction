@@ -57,7 +57,7 @@ audit_series_per_job = 128
 [scheduling.workers]
 bybit = 4
 mexc = 3
-bitget = 2
+bitget = 3
 hyperliquid = 2
 
 [scheduling.rate_budgets]

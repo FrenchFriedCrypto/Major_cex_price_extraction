@@ -803,7 +803,17 @@ class SchedulingTests(unittest.TestCase):
     def test_dispatch_bounds_priority_and_reserved_live_slot(self):
         self.config = replace(self.config, scheduling=replace(self.config.scheduling,
                               workers={**self.config.scheduling.workers, "bybit": 3}))
-        self.markets([Market(str(i), f"S{i}", listing_ms=BASE - 10 * STEP) for i in range(4)])
+        self._assert_three_worker_dispatch("bybit")
+
+    def test_bitget_default_three_workers_preserve_live_priority(self):
+        self.assertEqual(self.config.scheduling.workers["bitget"], 3)
+        self.assertEqual(self.config.scheduling.rate_budgets["bitget"], 4)
+        self._assert_three_worker_dispatch("bitget")
+
+    def _assert_three_worker_dispatch(self, exchange):
+        self.config = replace(self.config, exchanges=(exchange,))
+        self.markets([Market(str(i), f"S{i}", listing_ms=BASE - 10 * STEP) for i in range(4)],
+                     exchange=exchange)
         svc = self.service()
         svc.planner.sync(self.now)
         network = DeferredNetwork()
@@ -1152,6 +1162,31 @@ class ExchangeAndRateTests(unittest.TestCase):
             stop.set()
             with self.assertRaises(rate.RequestCancelled):
                 future.result(timeout=5)
+        finally:
+            pool.close()
+
+    def test_bitget_three_concurrent_workers_use_one_configured_rate_limiter(self):
+        cfg = replace(load_config(CONFIG), exchanges=("bitget",))
+        stop = threading.Event()
+        barrier = threading.Barrier(3, timeout=5)
+        pool = ExchangeWorkerPool(cfg, stop)
+        try:
+            def worker():
+                import futures_common
+                limiter = rate.get_exchange_rate_limiter("bitget")
+                barrier.wait()
+                return threading.get_ident(), id(futures_common._HTTP_SESSION.session), limiter
+
+            with (patch.object(rate, "_LIMITERS", {}),
+                  patch.object(rate, "_EXCHANGE_BUDGETS", dict(rate._EXCHANGE_BUDGETS))):
+                rate.configure_exchange_rate_limits(cfg.scheduling.rate_budgets)
+                futures = [pool.submit("bitget", worker) for _ in range(3)]
+                results = [future.result(timeout=10) for future in futures]
+                self.assertEqual(len({r[0] for r in results}), 3)
+                self.assertEqual(len({r[1] for r in results}), 3)
+                self.assertTrue(all(r[2] is results[0][2] for r in results))
+                self.assertEqual(results[0][2].capacity, 4)
+                self.assertEqual(results[0][2].min_interval_seconds, 0.25)
         finally:
             pool.close()
 
