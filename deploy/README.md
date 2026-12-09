@@ -348,6 +348,34 @@ sudo systemctl is-enabled futures-collector.service
 
 ## Operating and rollback commands
 
+### Send collector status from the VM to Windows
+
+The VM can send a fresh JSON report to the `Downloads` folder in your Windows
+account. The PC must be reachable from the VM (for example over your private
+network or VPN), with OpenSSH Server running and an existing, writable
+`Downloads` folder in that account's SFTP home.
+[Windows OpenSSH Server setup](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse)
+
+From the VM, replace `User@my-pc` with your Windows account and PC address, or
+use a host alias from the VM user's `~/.ssh/config`. To check the connection,
+run `sftp User@my-pc`, verify the PC's host key fingerprint on first use, then
+enter `bye`. OpenSSH handles the key or prompts for the Windows account password
+in your VM terminal.
+
+Run from the collector checkout on the VM with the collector's Python interpreter:
+
+```bash
+python3 deploy/send_collector_status.py User@my-pc
+```
+
+For the systemd installation, use `.venv/bin/python` in place of `python3`.
+If your collector uses a custom config or data root, pass its `--config` or
+`--data-directory` to the script. Each successful run prints the path of a
+new `collector-status-*.json` file on the PC. An interrupted upload can leave
+a `.part` file. Rerunning generates a fresh report.
+
+### Service management
+
 `sudo systemctl stop|start|restart|status futures-collector.service`,
 `sudo journalctl -u futures-collector.service --since '24 hours ago'`, and
 `collector-status` are the normal operating tools. CLI mutations such as
