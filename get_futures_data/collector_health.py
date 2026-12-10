@@ -76,6 +76,7 @@ def collector_status(config, registry, *, now=None):
                 ("repair", "backfill", "unreachable", "inactive")
             }
             deferred = 0
+            pc_backed = {"ranges": 0, "candles": 0}
             availability_deferred = {"ranges": 0, "candles": 0}
             for gap in db.execute(
                 """SELECT g.* FROM candle_gaps g JOIN markets m ON m.id=g.market_id
@@ -83,6 +84,9 @@ def collector_status(config, registry, *, now=None):
                 key = gap["kind"] if gap["status"] == "pending" else gap["status"]
                 gaps[key]["ranges"] += 1
                 gaps[key]["candles"] += count_candles(interval, gap["start_ms"], gap["end_ms"])
+                if "pc_backed" in gap.keys() and gap["pc_backed"]:
+                    pc_backed["ranges"] += 1
+                    pc_backed["candles"] += count_candles(interval, gap["start_ms"], gap["end_ms"])
                 deferred += int(gap["status"] == "pending" and gap["next_attempt_ms"] > now)
                 if floor is not None and gap["status"] == "pending" and gap["start_ms"] < floor:
                     availability_deferred["ranges"] += 1
@@ -111,6 +115,7 @@ def collector_status(config, registry, *, now=None):
                 "gap_ranges_deferred": deferred,
                 "history_availability": evidence,
                 "availability_deferred": availability_deferred,
+                "pc_archive_coverage_in_vm_gaps": pc_backed,
                 "gaps": gaps,
             }
     return base

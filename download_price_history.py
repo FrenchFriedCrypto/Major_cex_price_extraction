@@ -5,7 +5,8 @@ The default destination is data/data_vm within this repository (collector,
 legacy and migration roots are never mirror destinations). Use --dry-run to inspect the remote inventory, --remote-dir to
 override discovery, and --local-dir to choose a different mirror.
 
-Only Python's standard library and the OpenSSH client are needed locally.
+Ordinary mirror transfers use Python's standard library and the OpenSSH client.
+The optional PC baseline integration also uses requirements-collector.txt.
 The VM needs Python 3 and, for DuckDB snapshots only, its existing DuckDB
 Python environment. A small helper is sent over SSH; nothing is installed.
 """
@@ -19,6 +20,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -512,6 +514,20 @@ def send_file(output, path, fingerprint, live_source=None):
                            "error": None if unchanged else "Remote file changed during transfer; retry later"})
 
 
+def pc_aliases(root, receipt):
+    """Map provider IDs only when both catalogs identify the same listing."""
+    listings = {(s["exchange"], s["symbol"]): s["listing_ms"] for s in receipt["series"]
+                if s["listing_ms"] is not None}
+    with contextlib.closing(sqlite3.connect(
+            (root / "metadata/state.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        markets = db.execute("""SELECT exchange,symbol,native_id,listing_ms FROM markets m
+            WHERE lifecycle=1 AND native_id<>symbol AND listing_ms IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM markets other WHERE other.exchange=m.exchange
+                            AND other.symbol=m.symbol AND other.id<>m.id)""")
+        return [[ex, sym, native] for ex, sym, native, listing in markets
+                if listings.get((ex, sym)) == listing]
+
+
 def remote_helper():
     """VM side: only transfer the selected legacy inventory or pinned snapshot."""
     incoming, out = sys.stdin.buffer, sys.stdout.buffer
@@ -530,6 +546,21 @@ def remote_helper():
                 operation = command.get("op")
                 if operation == "quit":
                     return 0
+                if operation == "pc_history":
+                    if pin is None or not (root / "metadata/state.sqlite").is_file():
+                        raise ValueError("PC coverage requires a pinned collector archive")
+                    receipt = command["receipt"]
+                    snapshot_relative(receipt["baseline"])
+                    aliases = pc_aliases(root, receipt)
+                    path = safe_destination(root, "metadata/pc-history.json")
+                    with local_lock(path.parent, lock_name=".pc-history.lock"):
+                        existing = json.loads(path.read_bytes()) if path.exists() else None
+                        if existing is not None and existing != receipt:
+                            raise ValueError("A different PC baseline is already registered on the VM")
+                        if existing is None:
+                            save_manifest(path, receipt)
+                    send_json(out, {"ok": True, "baseline": receipt["baseline"], "aliases": aliases})
+                    continue
                 if operation == "list":
                     if pin is not None:
                         release_remote_pin(root, pin)
@@ -788,6 +819,33 @@ def _protect_original(root):
             raise ValueError("Refusing to write into a collector, migration or backup root; choose a separate mirror")
 
 
+def reuse_baseline_file(source, destination, info):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as temp:
+        scratch = Path(temp.name)
+    try:
+        shutil.copyfile(source, scratch)
+        if scratch.stat().st_size != info["size_bytes"] or file_sha256(scratch) != info["sha256"]:
+            raise ValueError("Local baseline differs from the VM checksum")
+        with scratch.open("rb+") as stream:
+            os.fsync(stream.fileno())
+        os.replace(scratch, destination)
+    finally:
+        scratch.unlink(missing_ok=True)
+
+
+def register_pc_history(incoming, outgoing, baseline, progress):
+    from pc_futures_history import receipt
+    pc_receipt, manifest = receipt(baseline)
+    send_json(outgoing, {"op": "pc_history", "receipt": pc_receipt})
+    ack = receive_json(incoming)
+    if not ack.get("ok") or ack.get("baseline") != pc_receipt["baseline"]:
+        raise RuntimeError(ack.get("error", "VM did not acknowledge PC coverage"))
+    progress(f"VM stored PC coverage for baseline {ack['baseline']}. "
+             "The Python collector with PC history support applies it to background jobs.")
+    return manifest, ack["aliases"]
+
+
 def sync_committed(incoming, outgoing, args, connection_identity, listing, progress):
     """Incremental immutable transfer. Advance the local pointer only as a set."""
     root = args.local_dir.expanduser().resolve()
@@ -843,6 +901,19 @@ def sync_committed(incoming, outgoing, args, connection_identity, listing, progr
         if immutable.exists() and json.loads(immutable.read_bytes()) != snapshot:
             raise ValueError("Immutable local snapshot ID reused with different content")
         entries = cache["files"]
+        baseline_files = {}
+        reused = 0
+        aliases = None
+        if args.pc_baseline:
+            from pc_futures_history import accepted_baseline
+            baseline = args.pc_baseline.resolve()
+            if args.dry_run:
+                baseline_manifest, _ = accepted_baseline(baseline)
+            else:
+                baseline_manifest, rows = register_pc_history(incoming, outgoing, baseline, progress)
+                aliases = {"baseline": baseline_manifest["snapshot_id"], "snapshot": snapshot_id, "rows": rows}
+            baseline_files = {f["sha256"]: safe_destination(baseline, f["path"])
+                              for f in manifest_files(baseline_manifest)}
         previous_hashes = {f["path"]: f["sha256"] for f in manifest_files(previous)} if previous else {}
         for index, info in enumerate(files, 1):
             relative, target = info["path"], destinations[info["path"]]
@@ -863,6 +934,12 @@ def sync_committed(incoming, outgoing, args, connection_identity, listing, progr
                     # Do not overwrite unmanaged immutable paths, even with
                     # legacy --replace-existing. Use a separate mirror.
                     raise ValueError("Unmanaged file conflicts with immutable generation; choose another --local-dir")
+                if not args.force and expected_hash in baseline_files:
+                    if not args.dry_run:
+                        reuse_baseline_file(baseline_files[expected_hash], target, info)
+                        entries[relative] = {"sha256": expected_hash, "size_bytes": info["size_bytes"]}
+                    reused += 1
+                    continue
                 planned += 1
                 progress(f"[{index}/{len(files)}] {'WOULD DOWNLOAD' if args.dry_run else 'Downloading'} "
                          f"{relative} ({info['size_bytes']/2**20:,.1f} MiB)")
@@ -885,6 +962,10 @@ def sync_committed(incoming, outgoing, args, connection_identity, listing, progr
             # hashes, including reused files. Never advance on any failure.
             save_manifest(cache_path, cache)
             if failures == 0:
+                if aliases is not None:
+                    path = safe_destination(root, f"metadata/pc-aliases/{snapshot_id}.json")
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    save_manifest(path, aliases)
                 immutable.parent.mkdir(parents=True, exist_ok=True)
                 if not immutable.exists():
                     save_manifest(immutable, snapshot)
@@ -894,6 +975,8 @@ def sync_committed(incoming, outgoing, args, connection_identity, listing, progr
     progress("\nSummary")
     progress(f"  {'Would download' if args.dry_run else 'Downloaded'}: {planned if args.dry_run else downloaded}")
     progress(f"  Unchanged: {unchanged}")
+    if reused:
+        progress(f"  {'Would reuse' if args.dry_run else 'Reused'} from the PC baseline: {reused}")
     progress(f"  Failed/deferred: {failures}")
     progress(f"  Transferred: {transferred/2**30:.3f} GiB")
     if failures:
@@ -916,8 +999,16 @@ def sync(incoming, outgoing, args, connection_identity, progress=print):
     listing = receive_json(incoming)
     if not listing.get("ok"):
         raise RuntimeError(listing.get("error", "Could not list remote files"))
+    if args.register_pc_only:
+        if listing.get("mode") != "committed":
+            raise ValueError("PC coverage registration requires a committed Python collector archive")
+        register_pc_history(incoming, outgoing, args.pc_baseline.resolve(), progress)
+        send_json(outgoing, {"op": "quit"})
+        return 0
     if listing.get("mode") == "committed":
         return sync_committed(incoming, outgoing, args, connection_identity, listing, progress)
+    if args.pc_baseline:
+        progress("VM selected a legacy file archive. PC coverage registration needs a committed collector archive.")
     root = args.local_dir.expanduser().resolve()
     if (root / PUBLISHED_MANIFEST).exists():
         raise ValueError("Local mirror already has a committed archive; use a different legacy mirror")
@@ -1016,10 +1107,23 @@ def parse_args(argv=None):
     parser.add_argument("--replace-existing", action="store_true", help="Allow replacing local files not created by this downloader")
     parser.add_argument("--published-only", action="store_true",
                         help="Use the current committed manifest without requesting fresh hot candles")
+    parser.add_argument("--pc-baseline", type=Path,
+                        help="Register this frozen activated PC migration and reuse matching immutable files")
+    parser.add_argument("--register-pc-only", action="store_true",
+                        help="Send and confirm the PC coverage receipt without downloading any price files")
     parser.add_argument("--snapshot-timeout", type=float, default=120,
                         help="Maximum seconds to wait for an on-demand collector snapshot")
     parser.add_argument("--snapshot-id", help="Retrieve a specific retained immutable snapshot (use a separate mirror for older data)")
     args = parser.parse_args(argv)
+    default_data = Path(__file__).resolve().parent / "data"
+    baseline = default_data / "migration-full-20261202"
+    if (args.pc_baseline is None and args.local_dir.resolve() == default_data / "data_vm"
+            and (baseline / PUBLISHED_MANIFEST).is_file()):
+        args.pc_baseline = baseline
+    if args.register_pc_only:
+        if args.pc_baseline is None or args.dry_run:
+            parser.error("--register-pc-only requires an activated PC baseline and is incompatible with --dry-run")
+        args.published_only = True
     if args.busy_wait < 0:
         parser.error("--busy-wait cannot be negative")
     if not 0 <= args.snapshot_timeout <= 3600:
@@ -1069,6 +1173,11 @@ def main(argv=None):
                         remote_status = process.wait(timeout=30)
                     except subprocess.TimeoutExpired:
                         remote_status = 1
+                    if (not status and not remote_status and args.pc_baseline and not args.dry_run
+                            and not args.register_pc_only and (args.local_dir / PUBLISHED_MANIFEST).is_file()):
+                        from pc_futures_history import consolidate
+                        written = consolidate(args.pc_baseline, args.local_dir)
+                        print(f"PC consolidation wrote {written} combined monthly generations.")
                     return status or remote_status
                 finally:
                     if process.stdin is not None and not process.stdin.closed:

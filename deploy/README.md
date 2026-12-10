@@ -10,6 +10,8 @@ Never run both legacy and new collectors against the same exchange budgets.
 
 ## 1. Finish the local migration gate
 
+For the inventory of both PC futures stores, the current verification config, monthly consolidation and the coverage handoff to an existing standalone VM, follow [PC futures history](PC_HISTORY.md). The December 2 commands below describe the original stage. Current collector releases require the updated rate-budget settings in the PC procedure.
+
 From the Windows `Major_cex_price_extraction` repository, the complete stage
 created on 2026-12-02 is `data/migration-full-20261202`. All 43 databases
 (592,079,131 rows) are staged. The independent verification was intentionally

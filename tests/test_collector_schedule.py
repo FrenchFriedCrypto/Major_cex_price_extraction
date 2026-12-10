@@ -104,6 +104,44 @@ class SchedulingTests(unittest.TestCase):
         return dict(self.registry.db.execute("SELECT * FROM candle_series WHERE market_id=? AND interval=?",
                                              (market_id, interval)).fetchone())
 
+    def test_pc_receipt_skips_only_matched_ranges_and_can_be_withdrawn(self):
+        import json
+        from pc_history_coverage import RECEIPT, checksum
+        listing = BASE - 8 * STEP
+        mid = self.markets([Market("501", "AAA", listing_ms=listing)])["AAA"]
+        item = {"exchange": "bybit", "symbol": "AAA", "interval": "5m", "listing_ms": listing,
+                "first_verified_end_ms": listing + STEP, "delisted": False,
+                "ranges": [[listing, listing + 2 * STEP], [listing + 3 * STEP, BASE]]}
+        path = self.config.data_directory / RECEIPT
+        path.write_text(json.dumps({"version": 1, "baseline": "1"*32, "series": [item],
+                                    "sha256": checksum([item])}))
+        service = self.service()
+        service.planner.sync(self.now)
+        live = service.planner.next_live("bybit", self.now)
+        self.assertTrue(service.complete(live, success(live), self.now))
+        gap = service.planner.next_background("bybit", self.now)
+        self.assertEqual((gap.start_ms, gap.end_ms), (listing + 2 * STEP, listing + 3 * STEP))
+        self.assertTrue(service.complete(gap, success(gap), self.now))
+        self.assertIsNone(service.planner.next_background("bybit", self.now))
+        part = Partition("bybit", "5m", 2026, 11)
+        summary, _ = partition_coverage(self.registry.db, part, self.now, self.config)
+        self.assertEqual(summary["pc_archive_coverage_in_vm_gaps"], {"rows": 7, "ranges": 2})
+        self.assertEqual(summary["verified_rows"], 3)
+        self.assertEqual(service.planner._coverage(mid, "5m"), [(gap.start_ms, gap.end_ms),
+                                                               (live.start_ms, live.end_ms)])
+        IntegrityAuditor(self.config, self.registry).prepare()
+        self.registry.db.execute("UPDATE markets SET listing_ms=? WHERE id=?", (listing - STEP, mid))
+        restarted = self.service()
+        restarted.planner.sync(self.now)
+        self.assertFalse(any(g.pc_backed for g in restarted.planner.gaps(mid, "5m")))
+        self.registry.db.execute("UPDATE markets SET listing_ms=? WHERE id=?", (listing, mid))
+        restarted = self.service()
+        restarted.planner.sync(self.now)
+        self.assertTrue(any(g.pc_backed for g in restarted.planner.gaps(mid, "5m")))
+        path.unlink()
+        restarted.planner.sync(self.now + 11000)
+        self.assertFalse(any(g.pc_backed for g in restarted.planner.gaps(mid, "5m")))
+
     def test_partial_response_spans_follow_calendar_candle_boundaries(self):
         jan, feb, mar, apr, may = [int(datetime(2024, month, 1, tzinfo=timezone.utc).timestamp() * 1000)
                                   for month in range(1, 6)]

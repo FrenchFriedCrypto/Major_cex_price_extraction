@@ -81,6 +81,33 @@ class DownloaderTests(unittest.TestCase):
     def local_committed(self):
         return json.loads((self.local/downloader.PUBLISHED_MANIFEST).read_bytes())
 
+    def test_pc_receipt_delivery_and_identical_file_reuse(self):
+        import sqlite3
+        from contextlib import closing
+        generation = "a"*32
+        file = self.committed_file(generation, b"frozen archive bytes")
+        manifest = self.committed_snapshot("b"*32, [file], 0)
+        with closing(sqlite3.connect(self.remote/"metadata/state.sqlite")) as db:
+            db.execute("CREATE TABLE markets(id,native_id,exchange,symbol,listing_ms,lifecycle)")
+            db.execute("INSERT INTO markets VALUES (1,'701','bybit','AAA',123,1)")
+            db.commit()
+        base = self.root / "baseline"
+        path = base / file["path"]
+        path.parent.mkdir(parents=True)
+        path.write_bytes((self.remote/file["path"]).read_bytes())
+        doc = {"baseline": generation, "version": 1,
+               "series": [{"exchange":"bybit","symbol":"AAA","listing_ms":123}]}
+        with patch("pc_futures_history.receipt", return_value=(doc, manifest)), patch.object(
+                downloader, "receive_file", side_effect=AssertionError("unexpected VM transfer")):
+            self.assertEqual(self.sync("--pc-baseline", str(base), "--register-pc-only"), 0)
+            self.assertFalse(self.local.exists())
+            self.assertEqual(self.sync("--pc-baseline", str(base), "--published-only"), 0)
+            self.assertEqual(self.sync("--pc-baseline", str(base), "--published-only"), 0)
+        self.assertEqual(json.loads((self.remote/"metadata/pc-history.json").read_bytes()), doc)
+        self.assertEqual((self.local/file["path"]).read_bytes(), path.read_bytes())
+        aliases = self.local / f"metadata/pc-aliases/{manifest['snapshot_id']}.json"
+        self.assertEqual(json.loads(aliases.read_bytes())["rows"], [["bybit", "AAA", "701"]])
+
     def test_mirror_and_incremental_updates(self):
         path = self.exchange / "5m.csv"
         path.write_bytes(b"open,close\n1,2\n")

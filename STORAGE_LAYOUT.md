@@ -47,6 +47,8 @@ See [deploy/README.md](deploy/README.md) for deployment instructions.
 
 ## Existing files and the unactivated historical migration
 
+For the current PC inventory, verification procedure, combined history reader and VM coverage registration, see [PC futures history and the VM collector](deploy/PC_HISTORY.md). The notes below record the state at the time of the original layout change.
+
 The existing `connect_vm.py` (including its original credentials), downloader,
 downloader tests, benchmark program and historical benchmark evidence have been
 relocated into this repository. No credentials were copied into the safe

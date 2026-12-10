@@ -318,6 +318,9 @@ class Registry:
                 self.db.execute("PRAGMA synchronous = FULL")
                 self.db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA +
                                       "\nPRAGMA user_version = 4;\nCOMMIT;")
+                with self.transaction():
+                    if "pc_backed" not in {r[1] for r in self.db.execute("PRAGMA table_info(candle_gaps)")}:
+                        self.db.execute("ALTER TABLE candle_gaps ADD COLUMN pc_backed INTEGER NOT NULL DEFAULT 0")
         except BaseException:
             self.db.close()
             raise

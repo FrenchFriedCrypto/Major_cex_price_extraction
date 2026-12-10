@@ -164,6 +164,54 @@ class MigrationTests(unittest.TestCase):
             self.run_migration("activate","--only","bitget/1w")
         self.assertFalse((self.stage/"metadata/published_manifest.json").exists())
 
+    def test_pc_history_combines_verified_baseline_and_independent_mirror(self):
+        import pyarrow as pa
+        import pc_futures_history as history
+        import download_price_history as download
+
+        self.fixture()
+        self.run_migration("stage")
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            history.receipt(self.stage)
+        self.run_migration("verify")
+        self.run_migration("activate")
+        doc, base = history.receipt(self.stage)
+        self.assertEqual(len(doc["series"]), 3)
+        mirror = self.root / "mirror"
+        part = next(p for p in base["partitions"] if p["exchange"] == "bybit")
+        source = pq.ParquetFile(self.stage / part["files"][0]["path"]).read()
+        row = next(r for r in source.to_pylist() if r["Symbol"] == "AAAUSDT")
+        row.update({"Close": 11., "Instrument id": "501", "Revision": 1})
+        newer = dict(row)
+        for name in ("Open time", "Close time"):
+            newer[name] += timedelta(minutes=30)
+        snapshot = "2"*32
+        relative = f"futures/bybit/5m/year=2026/month=11/part-{snapshot}-0000.parquet"
+        path = mirror / relative
+        path.parent.mkdir(parents=True)
+        pq.write_table(pa.Table.from_pylist([row, newer], schema=source.schema), path)
+        f = {"path": relative, "row_count": 2, "sha256": download.file_sha256(path),
+             "size_bytes": path.stat().st_size}
+        remote = {"manifest_version": 1, "snapshot_id": snapshot, "created_ms": BASE_MS,
+                  "high_water_revision": 1, "partitions": [{**part, "row_count": 2, "files": [f],
+                                                           "coverage": {"verified_rows": 2}}]}
+        for rel in (download.PUBLISHED_MANIFEST, download.snapshot_relative(snapshot),
+                    f"metadata/pc-aliases/{snapshot}.json"):
+            dest = mirror / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            download.save_manifest(dest, remote if "pc-aliases" not in rel else
+                                   {"baseline": base["snapshot_id"], "snapshot": snapshot,
+                                    "rows": [["bybit", "AAAUSDT", "501"]]})
+        with duckdb.connect() as db:
+            history.history_view(db, self.stage, mirror, "bybit", "5m")
+            self.assertEqual(db.execute('SELECT count(*),sum("Revision") FROM candles').fetchone(), (5, 2))
+            self.assertEqual(db.execute('SELECT count(*) FROM candles WHERE "Instrument id"=\'501\'').fetchone(), (3,))
+        self.assertEqual(history.consolidate(self.stage, mirror), 1)
+        self.assertEqual(history.consolidate(self.stage, mirror), 0)
+        with history.open_history("bybit", "5m", baseline=self.stage, mirror=mirror) as db:
+            self.assertEqual(db.execute('SELECT count(*),sum("Revision") FROM candles').fetchone(), (5, 2))
+            self.assertEqual(db.execute('SELECT count(*) FROM prices').fetchone(), (5,))
+
     def test_deployment_gate_and_recovery_after_interrupted_publication(self):
         with self.assertRaises(ValueError):
             preflight(self.cfg())

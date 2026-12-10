@@ -1,0 +1,429 @@
+"""Catalog the PC migration and query its canonical candles alongside a VM mirror."""
+
+import argparse
+from collections import defaultdict
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import uuid
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from download_price_history import (
+    PUBLISHED_MANIFEST, file_sha256, local_lock, manifest_files, safe_destination, snapshot_relative,
+)
+
+REPO = Path(__file__).resolve().parent
+sys.path.insert(0, str(REPO / "get_futures_data"))
+from collector_archive import _connect, _write_generation
+from collector_archive_common import Partition, PRICE_SCHEMA, atomic_write, candle_count, check_parquet_file, json_bytes
+from collector_config import load_config
+from collector_migration import check_inventory, fingerprint
+from pc_history_coverage import checksum, load_ranges
+
+DEFAULT_BASELINE = REPO / "data/migration-full-20261202"
+DEFAULT_MIRROR = REPO / "data/data_vm"
+DEFAULT_CATALOG = REPO / "data/pc-history"
+
+
+def read_state(root):
+    return sqlite3.connect((root / "metadata/state.sqlite").resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def coverage_series(db):
+    series = {}
+    for exchange, symbol, interval, listing, ended, first, a, b in db.execute("""
+            SELECT m.exchange,m.symbol,c.interval,l.declared_listing_ms,l.legacy_delisted,
+                   l.first_verified_end_ms,c.start_ms,c.end_ms
+            FROM verified_coverage c JOIN markets m ON m.id=c.market_id
+            JOIN legacy_market_identity l ON l.exchange=m.exchange AND l.symbol=m.symbol
+            WHERE m.lifecycle=1 AND m.native_id=l.canonical_native_id
+            ORDER BY m.exchange,m.symbol,c.interval,c.start_ms"""):
+        item = series.setdefault((exchange, symbol, interval), {
+            "exchange": exchange, "symbol": symbol, "interval": interval, "listing_ms": listing,
+            "delisted": bool(ended), "first_verified_end_ms": first, "ranges": []})
+        item["ranges"].append([a, b])
+    return list(series.values())
+
+
+def published(root):
+    manifest = json.loads((root / PUBLISHED_MANIFEST).read_bytes())
+    if manifest != json.loads((root / snapshot_relative(manifest["snapshot_id"])).read_bytes()):
+        raise ValueError("Published pointer differs from its immutable manifest")
+    manifest_files(manifest)
+    return manifest
+
+
+def accepted_baseline(root):
+    manifest = published(root)
+    with closing(read_state(root)) as db:
+        db.execute("BEGIN")
+        state = db.execute("SELECT status,verified_ms,baseline_snapshot_id FROM migration_state").fetchone()
+        if (not state or state[0] != "activated" or state[1] is None
+                or state[2] != manifest["snapshot_id"] or manifest["high_water_revision"] != 0):
+            raise ValueError("PC baseline must be an independently verified, activated, frozen migration")
+        archived = db.execute("SELECT manifest_json FROM archive_snapshots WHERE snapshot_id=?", (state[2],)).fetchone()
+        if (not archived or json.loads(archived[0]) != manifest or
+                db.execute("SELECT revision FROM candle_revision WHERE singleton=1").fetchone() != (0,)):
+            raise ValueError("PC catalog differs from the frozen migration")
+        series = coverage_series(db)
+    totals = defaultdict(int)
+    for s in series:
+        totals[s["exchange"], s["interval"]] += sum(candle_count(s["interval"], a, b) for a,b in s["ranges"])
+    expected = defaultdict(int)
+    for p in manifest["partitions"]:
+        expected[p["exchange"], p["interval"]] += p["row_count"]
+    if any(totals[k] != expected[k] for k in set(totals) | set(expected)):
+        raise ValueError("PC coverage does not match baseline candle counts")
+    return manifest, series
+
+
+def receipt(root):
+    manifest, series = accepted_baseline(root)
+    for f in manifest_files(manifest, include_preserved=False):
+        path = safe_destination(root, f["path"])
+        if path.stat().st_size != f["size_bytes"] or file_sha256(path) != f["sha256"]:
+            raise ValueError(f"PC baseline file changed: {path}")
+    doc = {"version": 1, "baseline": manifest["snapshot_id"], "series": series, "sha256": checksum(series)}
+    load_ranges(doc)
+    return doc, manifest
+
+
+def binance_inventory(directory):
+    """Read Binance futures candles and lifecycle archives from their native schema."""
+    rows = []
+    for path in sorted(directory.glob("klines_*.duckdb")):
+        stamp = fingerprint(path)
+        with duckdb.connect(str(path), read_only=True, config={"threads": 2}) as db:
+            db.execute("BEGIN")
+            version, interval = db.execute("SELECT schema_version,timeframe FROM schema_metadata").fetchone()
+            if version != 2 or path.name != binance_filename(interval):
+                raise ValueError(f"Unexpected Binance schema version or timeframe in {path}")
+            symbols = [{"symbol": s, "rows": n, "first_open_utc": a.isoformat()+"Z",
+                        "last_open_utc": b.isoformat()+"Z"} for s,n,a,b in db.execute(
+                            "SELECT symbol,count(*),min(open_time),max(open_time) "
+                            "FROM candles GROUP BY symbol ORDER BY symbol").fetchall()]
+            archived = [{"symbol": s, "lifecycle_id": lifecycle, "class": category,
+                         "research_ready": ready, "rows": n, "first_open_utc": a.isoformat()+"Z",
+                         "last_open_utc": b.isoformat()+"Z"}
+                        for s,lifecycle,category,ready,n,a,b in db.execute("""
+                            SELECT exchange_symbol,lifecycle_id,record_class,is_research_ready,
+                                   count(*),min(open_time),max(open_time)
+                            FROM lifecycle_archive_candles GROUP BY ALL ORDER BY 1,2,3,4""").fetchall()]
+        if fingerprint(path) != stamp:
+            raise ValueError(f"Binance source changed during inventory: {path}")
+        populations = symbols + archived
+        rows.append({"key": "binance/"+interval, "source": str(path), "storage": "source_duckdb",
+                     "parquet_status": "planned", "fingerprint": stamp, "symbols": symbols,
+                     "archived_lifecycles": archived, "source_symbols": len({s["symbol"] for s in populations}),
+                     "source_rows": sum(s["rows"] for s in populations),
+                     "archived_rows": sum(s["rows"] for s in archived),
+                     "first_open_utc": min((s["first_open_utc"] for s in populations), default=None),
+                     "last_open_utc": max((s["last_open_utc"] for s in populations), default=None)})
+    if not rows:
+        raise ValueError(f"No Binance futures databases found at {directory}")
+    return rows
+
+
+def binance_filename(interval):
+    from futures_common import INTERVAL_MS
+    if interval not in INTERVAL_MS:
+        raise ValueError(f"Unknown Binance interval {interval!r}")
+    return "klines_" + ("1mo" if interval == "1M" else interval) + ".duckdb"
+
+
+def registered_binance(output):
+    path = output / "catalog.json"
+    if path.is_file():
+        value = json.loads(path.read_bytes()).get("binance_source")
+        if value:
+            return Path(value)
+    return None
+
+
+def catalog(root, output, binance=None, mirror=DEFAULT_MIRROR):
+    root = root.resolve()
+    report = json.loads((root / "metadata/migration_report.json").read_bytes())
+    inventory = report["inventory"]
+    check_inventory(inventory)
+    with closing(read_state(root)) as db:
+        series = coverage_series(db)
+    by_dataset = defaultdict(list)
+    for s in series:
+        by_dataset[s["exchange"] + "/" + s["interval"]].append(s)
+    parts = defaultdict(list)
+    for part in report["partitions"]:
+        parts["/".join(part["partition"][:2])].append(part)
+    rows = []
+    inputs = {d["key"]: d["files"] for d in inventory["datasets"]}
+    for d in report["datasets"]:
+        key = d["key"]
+        opens = []
+        exceptions = defaultdict(int)
+        for part in parts[key]:
+            for f in part["verified_files"]:
+                opens.extend(datetime.fromtimestamp(f[n] / 1000000, timezone.utc)
+                             for n in ("min_open_us", "max_open_us"))
+            for f in part["preservation_files"]:
+                with pq.ParquetFile(safe_destination(root, f["path"])) as pf:
+                    groups = pf.read(columns=["Symbol", "Open time"]).group_by("Symbol").aggregate(
+                        [("Open time", "count"), ("Open time", "min"), ("Open time", "max")])
+                    for group in groups.to_pylist():
+                        exceptions[group["Symbol"]] += group["Open time_count"]
+                        opens.extend((group["Open time_min"], group["Open time_max"]))
+        r = by_dataset[key]
+        symbols = {s["symbol"] for s in r} | exceptions.keys()
+        if sum(exceptions.values()) != d["preserved_rows"]:
+            raise ValueError(f"Preserved row totals differ for {key}")
+        rows.append({**d, "first_open_utc": min(opens).isoformat() if opens else None,
+                     "last_open_utc": max(opens).isoformat() if opens else None,
+                     "source_symbols": len(symbols), "preserved_rows_by_symbol": dict(exceptions),
+                     "input_bytes": sum(f["fingerprint"]["file"]["size"] for f in inputs[key]),
+                     "wal_bytes": sum((f["fingerprint"].get("wal") or {}).get("size", 0) for f in inputs[key]),
+                     "canonical_symbols": len(r), "contiguous_ranges": sum(len(s["ranges"]) for s in r)})
+    doc = {"cataloged_utc": datetime.now(timezone.utc).isoformat(), "status": report["status"],
+           "baseline_snapshot_id": report["baseline_snapshot_id"],
+           "baseline_verified_ms": report["verified_ms"], "staged_capture_ms": report["created_ms"],
+           "canonical_range_unit": "UTC epoch milliseconds, inclusive start and exclusive end",
+           "source": inventory["source_root"], "files": inventory["datasets"], "datasets": rows,
+           "preservation_reasons": report["preservation_reasons"], "canonical_coverage": series}
+    lines = ["# Local futures history", "", f"Source directory `{inventory['source_root']}`",
+             "", f"The migration is **{report['status']}**. "
+             f"The {len(rows)} datasets contain {report['source_rows']:,} rows, including "
+             f"{report['verified_rows']:,} canonical candles and {report['preserved_rows']:,} preserved rows. "
+             "Dates are observed UTC candle opens across all source rows. "
+             "Each symbol can have gaps. The JSON catalog records exact half-open canonical ranges in epoch milliseconds.",
+             "", "| Exchange / interval | First open (UTC) | Last open (UTC) | Source rows | Canonical | Preserved | Symbols (canonical / source) | Ranges |",
+             "|---|---|---|---:|---:|---:|---:|---:|"]
+    for r in rows:
+        lines.append(f"| {r['key']} | {(r['first_open_utc'] or '')[:19]} | {(r['last_open_utc'] or '')[:19]} | "
+                     f"{r['source_rows']:,} | {r['verified_rows']:,} | {r['preserved_rows']:,} | "
+                     f"{r['canonical_symbols']:,} / {r['source_symbols']:,} | {r['contiguous_ranges']:,} |")
+    binance = binance or registered_binance(output)
+    if binance:
+        extra = binance_inventory(binance.resolve())
+        doc["binance_source"] = str(binance.resolve())
+        lines += ["", "## Binance futures in DuckDB", "", f"Source directory `{binance.resolve()}`.",
+                  "These source rows can be queried directly. Their Parquet migration is planned. "
+                  "The VM coverage receipt covers the activated Parquet baseline.",
+                  "", "| Interval | First UTC open | Last UTC open | Symbols | Source rows | Archived lifecycle rows included |",
+                  "|---|---|---|---:|---:|---:|"]
+        for r in extra:
+            lines.append(f"| {r['key']} | {(r['first_open_utc'] or '')[:19]} | {(r['last_open_utc'] or '')[:19]} | "
+                         f"{r['source_symbols']:,} | {r['source_rows']:,} | {r['archived_rows']:,} |")
+        rows.extend(extra)
+    doc["source_rows"] = sum(r["source_rows"] for r in rows)
+    lines[2:2] = [f"The inventory covers **{len(rows)} exchange/interval datasets** "
+                   f"with **{doc['source_rows']:,} source rows**.", "", "## Four-exchange Parquet migration", ""]
+    vm_inventory = output / "vm-inventory.json"
+    if (mirror / PUBLISHED_MANIFEST).is_file():
+        current = published(mirror)
+        datasets = defaultdict(lambda: {"rows": 0, "files": 0, "partial_partitions": 0})
+        for p in current["partitions"]:
+            stats = datasets[p["exchange"] + "/" + p["interval"]]
+            stats["rows"] += p["row_count"]
+            stats["files"] += len(p["files"])
+            stats["partial_partitions"] += int(p["coverage"]["status"] == "partial")
+        vm = {"snapshot_id": current["snapshot_id"], "created_ms": current["created_ms"],
+              "revision": current["high_water_revision"], "datasets": dict(datasets)}
+        location = "Local VM mirror"
+    elif vm_inventory.is_file():
+        vm = json.loads(vm_inventory.read_bytes())
+        location = "Remote inventory at last inspection"
+    else:
+        vm = None
+    if vm:
+        doc["vm_snapshot"] = {"location": location, **vm}
+        created = datetime.fromtimestamp(vm["created_ms"] / 1000, timezone.utc).isoformat()
+        lines += ["", "## VM snapshot", "", f"{location}. Snapshot `{vm['snapshot_id']}` published {created}. "
+                  "These counts can overlap the PC inventory. The combined reader resolves overlaps at query time.",
+                  "", "| Exchange / interval | Published rows | Files | Partial partitions |", "|---|---:|---:|---:|"]
+        for k, v in sorted(vm["datasets"].items()):
+            lines.append(f"| {k} | {v['rows']:,} | {v['files']:,} | {v['partial_partitions']:,} |")
+    atomic_write(output / "catalog.json", json_bytes(doc))
+    atomic_write(output / "CATALOG.md", ("\n".join(lines) + "\n").encode())
+    return rows
+
+
+def parquet_sql(root, files):
+    paths = [safe_destination(root, f["path"]) for f in files]
+    if any(not p.is_file() for p in paths):
+        raise ValueError("A manifest-referenced canonical file is missing")
+    literals = ",".join("'" + p.as_posix().replace("'", "''") + "'" for p in paths)
+    return f"SELECT * FROM read_parquet([{literals}], hive_partitioning=false)"
+
+
+def history_view(db, baseline, mirror, exchange, interval):
+    """Bind one logical dataset to the current immutable local and mirrored file sets."""
+    baseline, mirror = baseline.resolve(), mirror.resolve()
+    base, _ = accepted_baseline(baseline)
+    remote = None
+    if (mirror / PUBLISHED_MANIFEST).exists():
+        remote = published(mirror)
+    elif (mirror / ".price-history-sync.json").exists():
+        raise ValueError("VM mirror contains legacy files. Convert it separately before combining archives.")
+    _bind_history(db, baseline, mirror, base, remote, exchange, interval)
+
+
+def _bind_history(db, baseline, mirror, base, remote, exchange, interval, *, build=False):
+    def months(manifest):
+        return {(p["year"], p["month"]): p["files"] for p in (manifest or {}).get("partitions", [])
+                if (p["exchange"], p["interval"]) == (exchange, interval) and p["files"]}
+    local, vm = months(base), months(remote)
+    if remote and remote.get("legacy_preservation", {}).get("baseline_snapshot_id") == base["snapshot_id"]:
+        local = {}  # The VM snapshot already supersedes this entire baseline.
+    aliases = {}
+    if remote and local:
+        path = safe_destination(mirror, f"metadata/pc-aliases/{remote['snapshot_id']}.json")
+        if path.is_file():
+            doc = json.loads(path.read_bytes())
+            if (doc["baseline"], doc["snapshot"]) == (base["snapshot_id"], remote["snapshot_id"]):
+                aliases = {s: n for ex, s, n in doc["rows"] if ex == exchange}
+    if aliases:
+        db.register("pc_aliases", pa.table({"legacy": list(aliases), "native": list(aliases.values())}))
+    def pc_sql(files):
+        sql = parquet_sql(baseline, files)
+        if aliases:
+            sql = (f'SELECT pc.* REPLACE (coalesce(a.native, pc."Instrument id") AS "Instrument id") '
+                   f'FROM ({sql}) pc LEFT JOIN pc_aliases a ON pc."Instrument id"=a.legacy')
+        return sql
+    queries, only_local, all_vm = [], [], []
+    consolidated = 0
+    cache = safe_destination(mirror, "metadata/pc-consolidated")
+    for month in sorted(local.keys() | vm.keys()):
+        old, new = local.get(month, []), vm.get(month, [])
+        new_hashes = {f["sha256"] for f in new}
+        old = [f for f in old if f["sha256"] not in new_hashes]
+        if old and new:
+            part = Partition(exchange, interval, *month)
+            signature = checksum([1, part.key, [f["sha256"] for f in old],
+                                  [f["sha256"] for f in new], aliases])
+            marker = cache / "partitions" / (signature + ".json")
+            if marker.is_file():
+                files = json.loads(marker.read_bytes())
+                if build:
+                    for f in files:
+                        check_parquet_file(cache, f)
+                queries.append(parquet_sql(cache, files))
+                continue
+            remote_sql = parquet_sql(mirror, new)
+            merged = (f'SELECT pc.* FROM ({pc_sql(old)}) pc ANTI JOIN '
+                      f'({remote_sql}) vm USING ("Instrument id","Lifecycle","Open time") '
+                      f'UNION ALL {remote_sql}')
+            if build:
+                for root, files in ((baseline, old), (mirror, new)):
+                    for f in files:
+                        check_parquet_file(root, f)
+                db.execute("CREATE OR REPLACE TEMP TABLE pc_month AS " + merged)
+                if db.execute('SELECT 1 FROM pc_month GROUP BY "Instrument id","Lifecycle","Open time" '
+                              'HAVING count(*)>1 LIMIT 1').fetchone():
+                    raise ValueError(f"Ambiguous instruments in combined partition {part.key}")
+                with tempfile.TemporaryDirectory(dir=cache) as scratch:
+                    files = _write_generation(db, "pc_month", part, uuid.uuid4().hex, build, Path(scratch))
+                atomic_write(marker, json_bytes(files))
+                consolidated += 1
+                queries.append(parquet_sql(cache, files))
+            else:
+                queries.append(merged)
+        else:
+            only_local.extend(old)
+            all_vm.extend(new)
+    if only_local:
+        queries.append(pc_sql(only_local))
+    if all_vm:
+        queries.append(parquet_sql(mirror, all_vm))
+    if not queries:
+        db.register("empty_candles", pa.Table.from_batches([], schema=PRICE_SCHEMA))
+        queries.append("SELECT * FROM empty_candles")
+    db.execute("CREATE OR REPLACE TEMP VIEW candles AS " + " UNION ALL ".join(queries))
+    return consolidated
+
+
+def consolidate(baseline, mirror):
+    """Materialize only mixed-source UTC months. Immutable inputs identify reusable output."""
+    baseline, mirror = baseline.resolve(), mirror.resolve()
+    base, _ = accepted_baseline(baseline)
+    if not (mirror / PUBLISHED_MANIFEST).is_file():
+        return 0
+    remote = published(mirror)
+    if remote.get("legacy_preservation", {}).get("baseline_snapshot_id") == base["snapshot_id"]:
+        return 0
+    series = {(p["exchange"], p["interval"]) for p in remote["partitions"] if p["files"]}
+    series &= {(p["exchange"], p["interval"]) for p in base["partitions"] if p["files"]}
+    cache = safe_destination(mirror, "metadata/pc-consolidated")
+    cfg = REPO / "data/migration-verification.toml"
+    if not cfg.is_file():
+        cfg = REPO / "get_futures_data/collector.toml"
+    config = load_config(cfg, data_directory=cache)
+    with local_lock(cache), tempfile.TemporaryDirectory(dir=cache) as scratch, _connect(config, Path(scratch)) as db:
+        return sum(_bind_history(db, baseline, mirror, base, remote, ex, interval, build=config)
+                   for ex, interval in sorted(series))
+
+
+@contextmanager
+def open_history(exchange, interval, *, baseline=DEFAULT_BASELINE, mirror=DEFAULT_MIRROR, binance_source=None):
+    """Expose the same eight UTC OHLCV fields in prices for every registered exchange."""
+    if exchange == "binance":
+        directory = binance_source or registered_binance(DEFAULT_CATALOG)
+        if directory is None:
+            raise ValueError("Register the Binance futures source with the catalog command first")
+        with duckdb.connect(str(directory / binance_filename(interval)), read_only=True) as db:
+            if db.execute("SELECT timeframe FROM schema_metadata").fetchone() != (interval,):
+                raise ValueError("Binance database timeframe differs from query")
+            db.execute("SET TimeZone='UTC'")
+            db.execute("""CREATE TEMP VIEW prices AS SELECT symbol AS "Symbol",
+                open_time AT TIME ZONE 'UTC' AS "Open time", open AS "Open", high AS "High",
+                low AS "Low", close AS "Close", volume AS "Volume",
+                close_time AT TIME ZONE 'UTC' AS "Close time" FROM candles""")
+            yield db
+    else:
+        with duckdb.connect() as db:
+            db.execute("SET TimeZone='UTC'")
+            history_view(db, baseline, mirror, exchange, interval)
+            db.execute("""CREATE TEMP VIEW prices AS SELECT "Symbol","Open time","Open","High",
+                "Low","Close","Volume","Close time" FROM candles""")
+            yield db
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
+    parser.add_argument("--mirror", type=Path, default=DEFAULT_MIRROR)
+    parser.add_argument("--binance-source", type=Path,
+                        help="Directory containing Binance futures klines_*.duckdb files")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("consolidate")
+    cat = sub.add_parser("catalog")
+    output = DEFAULT_CATALOG
+    cat.add_argument("--output", type=Path, default=output)
+    export = sub.add_parser("export-receipt")
+    export.add_argument("--output", type=Path, default=output / "pc-history.json")
+    query = sub.add_parser("query")
+    query.add_argument("exchange")
+    query.add_argument("interval")
+    query.add_argument("sql", help="SQL over prices or exchange-specific candle tables")
+    args = parser.parse_args()
+    if args.command == "catalog":
+        rows = catalog(args.baseline, args.output, args.binance_source, args.mirror)
+        print(f"{len(rows)} datasets cataloged in {args.output}")
+    elif args.command == "consolidate":
+        print(f"Wrote {consolidate(args.baseline, args.mirror)} combined monthly generations")
+    elif args.command == "export-receipt":
+        doc, _ = receipt(args.baseline.resolve())
+        atomic_write(args.output, json_bytes(doc))
+        print(f"Baseline {doc['baseline']}: {len(doc['series'])} series exported to {args.output}")
+    else:
+        with open_history(args.exchange, args.interval, baseline=args.baseline, mirror=args.mirror,
+                          binance_source=args.binance_source) as db:
+            print(db.sql(args.sql))
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    main()

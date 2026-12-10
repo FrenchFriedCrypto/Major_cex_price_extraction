@@ -347,8 +347,9 @@ def partition_coverage(db, partition, now_ms, config):
     if db.execute("PRAGMA user_version").fetchone()[0] >= 3:
         gap_summary = {key: {"rows": 0, "ranges": 0} for key in
                        ("repair", "backfill", "unreachable", "inactive")}
+        pc_backed = {"rows": 0, "ranges": 0}
         for gap in db.execute(
-            """SELECT g.start_ms,g.end_ms,g.kind,g.status FROM candle_gaps g
+            """SELECT g.* FROM candle_gaps g
                JOIN markets m ON m.id=g.market_id WHERE m.exchange=? AND g.interval=?
                AND g.start_ms<? AND g.end_ms>?""",
             (partition.exchange, partition.interval, expected_end, start),
@@ -358,7 +359,11 @@ def partition_coverage(db, partition, now_ms, config):
                 key = gap["kind"] if gap["status"] == "pending" else gap["status"]
                 gap_summary[key]["rows"] += candle_count(partition.interval, a, b)
                 gap_summary[key]["ranges"] += 1
+                if "pc_backed" in gap.keys() and gap["pc_backed"]:
+                    pc_backed["rows"] += candle_count(partition.interval, a, b)
+                    pc_backed["ranges"] += 1
         summary["scheduler_gaps"] = gap_summary
+        summary["pc_archive_coverage_in_vm_gaps"] = pc_backed
         if any(value["rows"] for value in gap_summary.values()):
             summary["status"] = "partial"
     schema = pa.schema([

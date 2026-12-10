@@ -16,6 +16,7 @@ from futures_common import (
 )
 from futures_rate_limit import HYPERLIQUID_CANDLE_LIMIT
 from collector_state import history_availability, valid_opening_hints
+from pc_history_coverage import PcHistory, mark_pc_gaps
 
 
 HISTORICAL_EMPTY_AGE_MS = 24 * 60 * 60 * 1000
@@ -65,6 +66,7 @@ class Gap:
     batch_limit: int | None = None
     failure_kind: str | None = None
     last_error: str | None = None
+    pc_backed: bool = False
 
 
 @dataclass(frozen=True)
@@ -184,6 +186,8 @@ class SeriesPlanner:
         self.batch_limit = batch_limit or (lambda exchange, _interval: self.options.batch_candles[exchange])
         self.jitter = jitter or (lambda seconds: seconds * random.uniform(0.8, 1.2))
         self._synced = {}
+        self.pc_history = PcHistory(config.data_directory)
+        self._pc_ranges = {}
 
     @staticmethod
     def _key(row):
@@ -196,10 +200,13 @@ class SeriesPlanner:
 
     def gaps(self, market_id, interval):
         return [Gap(**dict(row)) for row in self.db.execute(
-            """SELECT start_ms,end_ms,kind,status,attempts,next_attempt_ms,batch_limit,failure_kind,last_error
+            """SELECT start_ms,end_ms,kind,status,attempts,next_attempt_ms,batch_limit,failure_kind,last_error,pc_backed
                FROM candle_gaps WHERE market_id=? AND interval=? ORDER BY start_ms""", (market_id, interval))]
 
     def _save_gaps(self, market_id, interval, old, new):
+        spans = self._pc_ranges.get((market_id, interval), ())
+        if spans or any(g.pc_backed for g in new):
+            new = _merge_adjacent(mark_pc_gaps(new, spans))
         if old == new:
             return
         # Range rows, not a row for every missing candle. Replace atomically
@@ -207,10 +214,10 @@ class SeriesPlanner:
         self.db.execute("DELETE FROM candle_gaps WHERE market_id=? AND interval=?", (market_id, interval))
         self.db.executemany(
             """INSERT INTO candle_gaps
-               (market_id,interval,start_ms,end_ms,kind,status,attempts,next_attempt_ms,batch_limit,failure_kind,last_error)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+               (market_id,interval,start_ms,end_ms,kind,status,attempts,next_attempt_ms,batch_limit,failure_kind,last_error,pc_backed)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
             ((market_id, interval, g.start_ms, g.end_ms, g.kind, g.status, g.attempts,
-              g.next_attempt_ms, g.batch_limit, g.failure_kind, g.last_error) for g in new))
+              g.next_attempt_ms, g.batch_limit, g.failure_kind, g.last_error, g.pc_backed) for g in new))
 
     def _expected_start(self, market, interval):
         if market["listing_ms"] is not None:
@@ -223,6 +230,7 @@ class SeriesPlanner:
 
     def _sync_one(self, market, interval, now, target, reachable, opening=None):
         market_id = market["id"]
+        self._pc_ranges[market_id, interval] = self.pc_history.ranges_for(market, interval)
         start = self._expected_start(market, interval)
         active = market["ended_ms"] is None
         if not active:
@@ -262,6 +270,8 @@ class SeriesPlanner:
 
     def sync(self, now):
         """Recompute targets at native boundaries/discovery changes (and startup)."""
+        if self.pc_history.refresh(now):
+            self._synced.clear()
         for exchange in self.config.exchanges:
             version = self.registry.discovery_state(exchange)["version"]
             for interval in self.config.intervals:
@@ -337,7 +347,7 @@ class SeriesPlanner:
                 m.exchange,m.native_id,m.symbol
                 FROM candle_gaps g JOIN candle_series s USING(market_id,interval)
                 JOIN markets m ON m.id=g.market_id
-                WHERE {filters} AND g.kind=? AND g.status='pending' AND g.next_attempt_ms<=?
+                WHERE {filters} AND g.kind=? AND g.status='pending' AND g.pc_backed=0 AND g.next_attempt_ms<=?
                 AND (s.live_target_ms IS NULL OR COALESCE(s.last_verified_end_ms,-1)>=s.live_target_ms
                      OR g.start_ms<s.live_reserve_start_ms)
                 ORDER BY {('g.start_ms,' if exchange == 'hyperliquid' and kind == 'repair' else '')}
@@ -375,7 +385,7 @@ class SeriesPlanner:
             upper = min(upper, row["live_reserve_start_ms"])
         neighbors = self.db.execute(
             """SELECT * FROM candle_gaps WHERE market_id=? AND interval=?
-               AND status='pending' AND kind='repair' AND failure_kind='empty'
+               AND status='pending' AND pc_backed=0 AND kind='repair' AND failure_kind='empty'
                AND next_attempt_ms<=? AND start_ms<? AND end_ms>?""",
             (row["market_id"], interval, now, upper, retreat(interval, start, remaining)),
         ).fetchall()
