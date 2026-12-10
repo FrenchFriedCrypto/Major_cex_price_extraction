@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import duckdb
 import pyarrow.parquet as pq
@@ -163,6 +164,51 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaises(ArchiveError):
             self.run_migration("activate","--only","bitget/1w")
         self.assertFalse((self.stage/"metadata/published_manifest.json").exists())
+
+    def test_parallel_verify_checkpoints_still_hash_every_file_on_resume(self):
+        self.fixture()
+        cfg = self.root/"verify.toml"
+        cfg.write_text(CONFIG.read_text().replace("archive_threads = 1", "archive_threads = 4"))
+        self.run_migration("stage")
+        self.run_migration("verify", "--config", str(cfg), "--verify-workers", "2")
+        with patch("collector_migration._verify_dataset", side_effect=AssertionError("unexpected rescan")):
+            self.run_migration("verify", "--config", str(cfg), "--verify-workers", "2")
+            payload = next((self.stage/"futures").rglob("*.parquet"))
+            payload.write_bytes(b"broken generation")
+            with self.assertRaises(ArchiveError):
+                self.run_migration("verify", "--config", str(cfg), "--verify-workers", "2")
+        with self.assertRaises(ArchiveError):
+            self.run_migration("activate")
+
+    def test_mixed_source_verification_across_utc_months(self):
+        import pc_futures_history as history
+
+        _, _, csv_path = self.fixture()
+        with csv_path.open("a", newline="") as f:
+            csv.writer(f).writerow(price("AAAUSDT", BASE-timedelta(days=31))[1:])
+        self.run_migration("stage")
+        self.assertEqual(self.run_migration("verify"), 0)
+        with Registry(self.cfg().state_path, read_only=True) as registry:
+            months = registry.db.execute(
+                "SELECT month FROM migration_partitions WHERE exchange='bybit' ORDER BY month"
+            ).fetchall()
+            self.assertEqual([r[0] for r in months], [10, 11])
+        rows = history.catalog(self.stage, self.root/"catalog", mirror=self.root/"mirror")
+        bybit = next(row for row in rows if row["key"] == "bybit/5m")
+        # The October observation also predates the declared November listing.
+        self.assertEqual(bybit["preserved_rows_by_symbol"], {"AAAUSDT": 5})
+        self.assertTrue(bybit["first_open_utc"].startswith("2026-10-30"))
+
+    def test_native_verifier_detects_replaced_row_even_at_equal_count(self):
+        import pyarrow as pa
+        self.db("bybit", "5m", [price("AAA", BASE), price("AAA", BASE+timedelta(minutes=5))])
+        self.run_migration("stage")
+        path = next((self.stage/"futures").rglob("*.parquet"))
+        with pq.ParquetFile(path) as f:
+            table = f.read()
+        pq.write_table(pa.concat_tables([table.slice(0,1), table.slice(0,1)]), path)
+        with self.assertRaisesRegex(ArchiveError, "migration value-level"):
+            self.run_migration("verify")
 
     def test_pc_history_combines_verified_baseline_and_independent_mirror(self):
         import pyarrow as pa

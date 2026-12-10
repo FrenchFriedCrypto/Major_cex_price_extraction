@@ -25,7 +25,7 @@ Until conversion, the catalog's query command opens each registered Binance sour
 ## Migration and verification
 
 1. Keep the original databases and WALs together. The migration tool checks the original files and symbol metadata against the frozen inventory.
-2. Verify the stage with `collector_migration.py verify`. It compares both directions of the source and Parquet row multisets by exchange, interval and UTC month. It checks canonical identity, grid, coverage, preserved values, metadata and file hashes.
+2. Verify the stage with `collector_migration.py verify`. It checks exact equality of source and Parquet row multisets by exchange, interval and UTC month. It also checks canonical identity, grid, coverage, preserved values, metadata and file hashes.
 3. Activate the verified stage locally and run snapshot preflight. Activation publishes a baseline manifest and keeps both the input and preserved exceptions. Keep this PC archive frozen for subsequent downloads.
 4. Generate the catalog and the [portable VM coverage receipt](../data/pc-history/pc-history.json). The receipt exporter checks canonical file hashes and reconciles interval counts to the active manifest.
 
@@ -34,7 +34,7 @@ From the Windows repository, the commands for this stage are
 ```powershell
 $py = '.\.venv\Scripts\python.exe'
 $migration = @('--source','../Strategies/data/futures','--symbols','Symbols/futures','--config','data/migration-verification.toml','--stage-directory','data/migration-full-20261202')
-& $py get_futures_data/collector_migration.py @migration verify
+& $py get_futures_data/collector_migration.py @migration --verify-workers 2 verify
 if ($LASTEXITCODE -ne 0) { throw 'Verification failed' }
 & $py get_futures_data/collector_migration.py @migration activate
 if ($LASTEXITCODE -ne 0) { throw 'Activation failed' }
@@ -44,7 +44,16 @@ if ($LASTEXITCODE -ne 0) { throw 'Preflight failed' }
 & $py pc_futures_history.py export-receipt
 ```
 
-The verification TOML takes current collector settings and uses 6 GiB and four threads for local archive work. The old December 2 runtime TOML contains exchange request budgets above today's configured limits. For a new checkout, copy `get_futures_data/collector.toml` to `data/migration-verification.toml` and set `archive_memory_mib = 6144` and `archive_threads = 4`. After activation, use preflight and the catalog commands to recheck the baseline.
+The PC verification TOML uses current collector settings, `archive_memory_mib = 1024` and `archive_threads = 6`. Two workers share both budgets, giving each dataset 512 MiB of DuckDB memory and three query threads. Windows process memory also includes Arrow, Python, WAL replay and library allocations. For a new checkout, copy `get_futures_data/collector.toml` to `data/migration-verification.toml` and set those two storage fields. The December 2 runtime TOML contains obsolete request budgets. After activation, use preflight and the catalog commands to recheck the baseline.
+
+Native inputs use UTC range predicates on the original timestamp type. For a unique source key, an equal row count and an exact match for each source row prove equality, including nullable OHLCV fields. Mixed inputs retain multiset comparison. The verifier checkpoints each completed dataset in the staging catalog. A retry checks its source inventory, partition metadata and range signature, then rehashes all referenced files before marking the stage verified.
+
+On this PC, verifying the October 2026 MEXC 5-minute partition (8,647,550 candles) with one 512 MiB worker and three query threads gave these measurements. The elapsed times include reading the source and checking the converted values and coverage.
+
+| Verifier | Elapsed seconds | CPU seconds | Peak process memory |
+|---|---:|---:|---:|
+| Previous | 65.43 | 122.95 | 724 MiB |
+| Revised | 6.97 | 11.67 | 707 MiB |
 
 ## Register coverage with an existing VM
 

@@ -6,15 +6,19 @@ are never modified. A deep independent verification is required for activation.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 import csv
+from dataclasses import replace
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import tempfile
+import time
 import uuid
 
 import duckdb
@@ -209,6 +213,7 @@ def open_dataset(config, inventory, dataset, scratch):
             raise ArchiveError(f"source changed: {source['path']}")
     check_free_space(config)
     settings = {"threads": str(config.archive_threads), "memory_limit": f"{config.archive_memory_mib}MiB",
+                "preserve_insertion_order": "false",
                 "temp_directory": str(scratch / "spill"),
                 "max_temp_directory_size": f"{max(0, shutil.disk_usage(config.data_directory).free//2**20-config.min_free_mib)}MiB"}
     path = root / dbs[0]["path"] if dbs else ":memory:"
@@ -261,9 +266,11 @@ def open_dataset(config, inventory, dataset, scratch):
                     + ', CAST("Close time" AS TIMESTAMPTZ) AS "Close time", '
                     + f'{sql_literal(source["path"])} AS "Source file" FROM {expression}')
             con.execute("CREATE TEMP VIEW legacy_rows AS " + " UNION ALL ".join(selects))
-            if con.execute("""SELECT 1 FROM legacy_rows WHERE "Symbol" IS NULL OR "Symbol"=''
+            check_rows = "legacy_native_rows" if native_open_type else "legacy_rows"
+            if con.execute(f"""SELECT 1 FROM {check_rows} WHERE "Symbol" IS NULL OR "Symbol"=''
                 OR "Open time" IS NULL OR "Close time" IS NULL OR NOT isfinite("Open time")
-                OR NOT isfinite("Close time") OR year("Open time")<1970 OR year("Open time")>=9999 LIMIT 1""").fetchone():
+                OR NOT isfinite("Close time") OR epoch_us("Open time")<0
+                OR epoch_us("Open time")>=epoch_us(TIMESTAMP '9999-01-01') LIMIT 1""").fetchone():
                 raise ArchiveError("legacy source has invalid/unpartitionable primary keys; original retained")
             yield con, bool(dbs and len(dataset["files"]) == 1 and primary_key), native_open_type
             for source in dataset["files"]:
@@ -273,11 +280,12 @@ def open_dataset(config, inventory, dataset, scratch):
             con.rollback()
 
 
-def _import_markets(registry, con, exchange, interval, metadata, now):
+def _import_markets(registry, con, exchange, interval, metadata, now, *, native=False):
     listed, delisted, listing = metadata
+    source = "legacy_native_rows" if native else "legacy_rows"
     observed = {row[0]: (row[1], row[2]) for row in con.execute(
-        """SELECT "Symbol",min(epoch_ms("Open time")),max(epoch_ms("Close time"))
-           FROM legacy_rows GROUP BY "Symbol" """).fetchall()}
+        f"""SELECT "Symbol",min(epoch_ms("Open time")),max(epoch_ms("Close time"))
+           FROM {source} GROUP BY "Symbol" """).fetchall()}
     with registry.transaction():
         db = registry.db
         db.executemany(
@@ -318,26 +326,25 @@ def _grid_expressions(interval):
     return boundary, off_grid
 
 
-def _partition_source(con, part, native_open_type=None):
+def _partition_source(con, part, native_open_type=None, *, materialize=True):
     start, end = (ms * 1000 for ms in part.bounds)
     # With UTC set by open_dataset, casting month *bounds* to the native
     # timestamp type is equivalent to casting every timestamp before filtering.
     # Native bounds permit DuckDB's storage-level predicate/zone-map pruning.
-    # Materialize only the selected month: independent comparisons still read
-    # the original source snapshot, but do not rescan it for each EXCEPT ALL.
     if native_open_type is not None:
         if native_open_type not in {"TIMESTAMP", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP WITH TIME ZONE"}:
             raise ArchiveError("unsupported native migration timestamp type")
-        select = ('SELECT "Symbol", CAST("Open time" AS TIMESTAMPTZ) AS "Open time", '
+        select = ('SELECT "Symbol", make_timestamptz(epoch_us("Open time")) AS "Open time", '
                   + ', '.join(f'"{c}"' for c in RAW_COLUMNS[2:7])
-                  + ', CAST("Close time" AS TIMESTAMPTZ) AS "Close time", "Source file" '
+                  + ', make_timestamptz(epoch_us("Close time")) AS "Close time", "Source file" '
                   + 'FROM legacy_native_rows WHERE '
                   + f'"Open time">=CAST(make_timestamptz({start}) AS {native_open_type}) '
                   + f'AND "Open time"<CAST(make_timestamptz({end}) AS {native_open_type})')
     else:
         select = (f'SELECT * FROM legacy_rows WHERE "Open time">=make_timestamptz({start}) '
                   f'AND "Open time"<make_timestamptz({end})')
-    con.execute("CREATE OR REPLACE TEMP TABLE partition_raw AS " + select)
+    kind = "TABLE" if materialize else "VIEW"
+    con.execute(f"CREATE OR REPLACE TEMP {kind} partition_raw AS " + select)
 
 
 def _classify(con, part, listing, now, config, unique):
@@ -425,7 +432,7 @@ def _write_preserved(con, part, generation, config, scratch):
     return files
 
 
-def _compare_partition(con, config, active, preserved):
+def _compare_partition(con, config, active, preserved, *, unique=False):
     """Exact multiset comparison incl nullable/NaN values and duplicate records."""
     root = config.data_directory
     selects = []
@@ -441,10 +448,19 @@ def _compare_partition(con, config, active, preserved):
     target_count = con.execute("SELECT count(*) FROM converted_rows").fetchone()[0]
     if source_count != target_count or source_count != active["row_count"] + preserved["row_count"]:
         raise ArchiveError("source/converted migration row counts differ")
-    for left, right in (("partition_raw", "converted_rows"), ("converted_rows", "partition_raw")):
-        if con.execute(f"""SELECT 1 FROM (SELECT {RAW_SQL} FROM {left}
-                       EXCEPT ALL SELECT {RAW_SQL} FROM {right}) LIMIT 1""").fetchone():
-            raise ArchiveError("migration value-level bidirectional difference")
+    if unique:
+        # A native primary key guarantees distinct source rows. With equal
+        # cardinality, finding each complete source row proves a bijection.
+        differences = " OR ".join(f's."{col}" IS DISTINCT FROM t."{col}"' for col in RAW_COLUMNS[2:])
+        mismatch = con.execute(f"""SELECT 1 FROM partition_raw s LEFT JOIN converted_rows t
+            USING ("Symbol","Open time") WHERE t."Symbol" IS NULL OR {differences} LIMIT 1""").fetchone()
+    else:
+        # Equal counts and an empty multiset difference imply equality in both
+        # directions, including duplicate rows and nullable legacy values.
+        mismatch = con.execute(f"""SELECT 1 FROM (SELECT {RAW_SQL} FROM partition_raw
+            EXCEPT ALL SELECT {RAW_SQL} FROM converted_rows) LIMIT 1""").fetchone()
+    if mismatch:
+        raise ArchiveError("migration value-level bidirectional difference")
     return source_count
 
 
@@ -512,9 +528,11 @@ def stage_dataset(config, registry, inventory, dataset, now):
     with tempfile.TemporaryDirectory(prefix="legacy-dataset-", dir=config.data_directory / "staging") as work:
         scratch = Path(work)
         with open_dataset(config, inventory, dataset, scratch) as (con, unique, native_open_type):
-            _import_markets(registry, con, exchange, interval, metadata, now)
-            groups = con.execute("""SELECT year("Open time"),month("Open time"),count(*)
-                                 FROM legacy_rows GROUP BY 1,2 ORDER BY 1,2""").fetchall()
+            _import_markets(registry, con, exchange, interval, metadata, now, native=bool(native_open_type))
+            source = "legacy_native_rows" if native_open_type else "legacy_rows"
+            utc = 'make_timestamp(epoch_us("Open time"))'
+            groups = con.execute(f"""SELECT year({utc}),month({utc}),count(*)
+                                 FROM {source} GROUP BY 1,2 ORDER BY 1,2""").fetchall()
             for year, month, count in groups:
                 part = Partition(exchange, interval, year, month)
                 existing = registry.db.execute("SELECT * FROM migration_partitions WHERE exchange=? AND interval=? AND year=? AND month=?",
@@ -528,7 +546,9 @@ def stage_dataset(config, registry, inventory, dataset, now):
                     check_preservation(config.data_directory, {"format_version": 1, "partitions": [preserved]})
                     continue
                 check_free_space(config)
-                _partition_source(con, part, native_open_type)
+                # classified already materializes the month's rows. On native
+                # stores re-read the pruned source for the independent comparison.
+                _partition_source(con, part, native_open_type, materialize=not unique)
                 _classify(con, part, metadata[2], now, config, unique)
                 valid = con.execute("SELECT count(*) FROM valid_rows").fetchone()[0]
                 reasons = dict(con.execute("SELECT reason,count(*) FROM classified WHERE reason IS NOT NULL GROUP BY reason").fetchall())
@@ -541,7 +561,7 @@ def stage_dataset(config, registry, inventory, dataset, now):
                           "row_count": valid, "high_water_revision": 0, "files": files}
                 preserved = {**key, "row_count": sum(reasons.values()), "reasons": reasons,
                              "files": exception_files}
-                _compare_partition(con, config, active, preserved)
+                _compare_partition(con, config, active, preserved, unique=unique)
                 for file in files:
                     check_parquet_file(config.data_directory, file)
                 check_preservation(config.data_directory, {"format_version": 1, "partitions": [preserved]})
@@ -637,7 +657,67 @@ def make_manifest(config, registry, inventory, now, snapshot_id=None):
                 "partitions": preserved, "metadata_files": metadata}}
 
 
-def verify_stage(config, registry, inventory):
+def _verification_signature(config, registry, inventory, dataset, staged, capture, report):
+    exchange, interval = dataset["key"].split("/")
+    ranges = list(map(tuple, registry.db.execute("""SELECT m.native_id,m.lifecycle,c.start_ms,c.end_ms
+        FROM verified_coverage c JOIN markets m ON m.id=c.market_id WHERE m.exchange=? AND c.interval=?
+        ORDER BY 1,2,3,4""", (exchange, interval))))
+    return hashlib.sha256(json_bytes([1, capture, config.settlement_delay_seconds, inventory, dataset,
+                                      staged, ranges, report])).hexdigest()
+
+
+def _verify_dataset(config, inventory, dataset, staged, capture, report):
+    exchange, interval = dataset["key"].split("/")
+    with (tempfile.TemporaryDirectory(prefix="legacy-verify-", dir=config.data_directory/"staging") as work,
+          Registry(config.state_path, read_only=True) as reader,
+          open_dataset(config, inventory, dataset, Path(work)) as (con, unique, native_type)):
+        reader.db.execute("BEGIN")
+        groups = {(a["year"], a["month"]) for a, _ in staged}
+        # Native DuckDB row groups already support range pruning. CSV inputs
+        # instead get one spillable, month-clustered table to avoid reparsing.
+        relation = "legacy_native_rows" if native_type else "legacy_rows"
+        utc = 'make_timestamp(epoch_us("Open time"))'
+        clustered = not native_type and len(groups) > 1
+        if clustered:
+            con.execute(f"""CREATE TEMP TABLE source_months AS SELECT {RAW_SQL},
+                (year({utc})*100+month({utc}))::INTEGER AS ym FROM legacy_rows ORDER BY ym""")
+            relation = "source_months"
+        actual = set(con.execute(f"SELECT DISTINCT year({utc}),month({utc}) FROM {relation}").fetchall())
+        if actual != groups:
+            raise ArchiveError("source partition inventory differs from staged counts")
+        last_update = time.monotonic()
+        for index, (a, p) in enumerate(staged, 1):
+            part = Partition(exchange, interval, a["year"], a["month"])
+            if clustered:
+                con.execute(f"CREATE OR REPLACE TEMP VIEW partition_raw AS SELECT {RAW_SQL} "
+                            f"FROM source_months WHERE ym={part.year*100+part.month}")
+            else:
+                _partition_source(con, part, native_type)
+            _compare_partition(con, config, a, p, unique=unique)
+            summary, ranges = partition_coverage(reader.db, part, capture, config)
+            con.register("verified_ranges", ranges)
+            if a["files"]:
+                paths = "[" + ",".join(sql_literal(safe_file(config.data_directory, f["path"]))
+                                       for f in a["files"]) + "]"
+                con.execute(f"CREATE OR REPLACE TEMP VIEW migrated_active AS SELECT * FROM read_parquet({paths},hive_partitioning=false)")
+                if con.execute('SELECT 1 FROM migrated_active WHERE "Instrument id"<>"Symbol" OR "Lifecycle"<>1 OR "Revision"<>0 LIMIT 1').fetchone():
+                    raise ArchiveError("legacy canonical identity/revision changed")
+                # Exact multiset equality with a primary-key source and the
+                # identity check above already prove uniqueness of active keys.
+                if _validate_relation(con, "migrated_active", part, 0, capture, config,
+                                      unique_keys_proven=unique) != summary["verified_rows"]:
+                    raise ArchiveError("independent verified coverage check failed")
+            elif summary["verified_rows"]:
+                raise ArchiveError("verified coverage refers to missing active files")
+            con.unregister("verified_ranges")
+            if time.monotonic() - last_update >= 30:
+                print(f"  {dataset['key']} checked {index}/{len(staged)} UTC months", flush=True)
+                last_update = time.monotonic()
+        if _db_metadata(con, config, dataset, verify=True) != report["metadata_files"]:
+            raise ArchiveError("staged DuckDB metadata changed")
+
+
+def verify_stage(config, registry, inventory, *, workers=1):
     check_inventory(inventory)
     reports = _reports(registry)
     if {r["key"] for r in reports} != set(inventory["selection"]):
@@ -645,40 +725,32 @@ def verify_stage(config, registry, inventory):
     registry.db.execute("UPDATE migration_state SET status='staging',verified_ms=NULL WHERE singleton=1")
     _copy_symbol_metadata(config, inventory, verify=True)
     capture = registry.db.execute("SELECT created_ms FROM migration_state WHERE singleton=1").fetchone()[0]
-    for dataset in inventory["datasets"]:
-        exchange, interval = dataset["key"].split("/")
-        staged = _dataset_partitions(registry, exchange, interval)
-        with tempfile.TemporaryDirectory(prefix="legacy-verify-",dir=config.data_directory/"staging") as work:
-            with open_dataset(config,inventory,dataset,Path(work)) as (con,_,native_open_type):
-                groups = con.execute("""SELECT year("Open time"),month("Open time"),count(*)
-                                     FROM legacy_rows GROUP BY 1,2 ORDER BY 1,2""").fetchall()
-                if [(a["year"],a["month"],a["row_count"]+p["row_count"]) for a,p in staged] != groups:
-                    raise ArchiveError("source partition inventory differs from staged counts")
-                for a,p in staged:
-                    part = Partition(exchange,interval,a["year"],a["month"])
-                    _partition_source(con,part,native_open_type)
-                    _compare_partition(con,config,a,p)
-                    # Check the active subset against the independently
-                    # recorded coverage and canonical key/grid constraints.
-                    summary, ranges = partition_coverage(registry.db, part, capture, config)
-                    con.register("verified_ranges", ranges)
-                    if a["files"]:
-                        paths = "[" + ",".join(sql_literal(safe_file(config.data_directory, f["path"]))
-                                                for f in a["files"]) + "]"
-                        con.execute(f"CREATE OR REPLACE TEMP VIEW migrated_active AS SELECT * FROM read_parquet({paths},hive_partitioning=false)")
-                        if _validate_relation(con,"migrated_active",part,0,capture,config)!=summary["verified_rows"]:
-                            raise ArchiveError("independent verified coverage check failed")
-                        if con.execute('SELECT 1 FROM migrated_active WHERE "Instrument id"<>"Symbol" OR "Lifecycle"<>1 OR "Revision"<>0 LIMIT 1').fetchone():
-                            raise ArchiveError("legacy canonical identity/revision changed")
-                        con.execute("DROP VIEW migrated_active")
-                    elif summary["verified_rows"]:
-                        raise ArchiveError("verified coverage refers to missing active files")
-                    con.unregister("verified_ranges")
-                actual = _db_metadata(con,config,dataset,verify=True)
-                expected = next(r["metadata_files"] for r in reports if r["key"]==dataset["key"])
-                if actual != expected:
-                    raise ArchiveError("staged DuckDB metadata changed")
-        print(f"  independently verified {dataset['key']}",flush=True)
+    registry.db.execute("CREATE TABLE IF NOT EXISTS migration_verification (dataset TEXT PRIMARY KEY, signature TEXT NOT NULL)")
+    completed = dict(registry.db.execute("SELECT dataset,signature FROM migration_verification"))
+    by_key = {r["key"]: r for r in reports}
+    workers = min(workers, config.archive_threads, max(1, config.archive_memory_mib // 256), len(reports))
+    budget = replace(config, archive_memory_mib=config.archive_memory_mib // workers,
+                     archive_threads=max(1, config.archive_threads // workers))
+    print(f"Verification uses {workers} dataset worker(s), each with a {budget.archive_memory_mib} MiB "
+          f"DuckDB budget and {budget.archive_threads} threads", flush=True)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = {}
+        for dataset in sorted(inventory["datasets"], key=lambda d: -by_key[d["key"]]["source_rows"]):
+            key = dataset["key"]
+            staged = _dataset_partitions(registry, *key.split("/"))
+            signature = _verification_signature(config, registry, inventory, dataset, staged, capture, by_key[key])
+            if completed.get(key) != signature:
+                future = pool.submit(_verify_dataset, budget, inventory, dataset, staged, capture, by_key[key])
+                pending[future] = (key, signature)
+        try:
+            for future in as_completed(pending):
+                future.result()
+                key, signature = pending[future]
+                registry.db.execute("INSERT OR REPLACE INTO migration_verification VALUES (?,?)", (key, signature))
+                print(f"  independently verified {key}", flush=True)
+        finally:
+            for future in pending:
+                future.cancel()
     manifest = make_manifest(config,registry,inventory,capture)
     ArchivePublisher(config,registry)._verify_files(manifest,full_hash=True)
     check_inventory(inventory)
@@ -711,6 +783,8 @@ def main(argv=None):
     parser.add_argument("--stage-directory",type=Path)
     parser.add_argument("--config",type=Path,default=DEFAULT_CONFIG)
     parser.add_argument("--only",action="append",help="Optional exchange/timeframe subset for an isolated pilot; repeat to select multiple")
+    parser.add_argument("--verify-workers", type=int, choices=range(1,5), default=1,
+                        help="Concurrent datasets sharing the configured DuckDB memory and thread budgets (1-4)")
     parser.add_argument("command",choices=("plan","stage","verify","activate"))
     args=parser.parse_args(argv)
     inventory=build_inventory(args.source,args.symbols,args.only)
@@ -751,7 +825,7 @@ def main(argv=None):
                 check_inventory(inventory)
                 _copy_symbol_metadata(config,inventory,verify=True)
             elif args.command=="verify":
-                verify_stage(config,registry,inventory)
+                verify_stage(config,registry,inventory,workers=args.verify_workers)
             else:
                 if state["status"]!="verified" or not inventory["complete_selection"]:
                     raise ArchiveError("activation requires an independently verified complete inventory; partial pilots cannot activate")

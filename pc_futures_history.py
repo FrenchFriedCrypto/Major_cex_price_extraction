@@ -13,6 +13,7 @@ import uuid
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from download_price_history import (
@@ -100,7 +101,8 @@ def binance_inventory(directory):
     rows = []
     for path in sorted(directory.glob("klines_*.duckdb")):
         stamp = fingerprint(path)
-        with duckdb.connect(str(path), read_only=True, config={"threads": 2}) as db:
+        settings = {"threads": 3, "memory_limit": "512MiB", "preserve_insertion_order": "false"}
+        with duckdb.connect(str(path), read_only=True, config=settings) as db:
             db.execute("BEGIN")
             version, interval = db.execute("SELECT schema_version,timeframe FROM schema_metadata").fetchone()
             if version != 2 or path.name != binance_filename(interval):
@@ -172,11 +174,12 @@ def catalog(root, output, binance=None, mirror=DEFAULT_MIRROR):
                              for n in ("min_open_us", "max_open_us"))
             for f in part["preservation_files"]:
                 with pq.ParquetFile(safe_destination(root, f["path"])) as pf:
-                    groups = pf.read(columns=["Symbol", "Open time"]).group_by("Symbol").aggregate(
-                        [("Open time", "count"), ("Open time", "min"), ("Open time", "max")])
-                    for group in groups.to_pylist():
-                        exceptions[group["Symbol"]] += group["Open time_count"]
-                        opens.extend((group["Open time_min"], group["Open time_max"]))
+                    for batch in pf.iter_batches(batch_size=65536, columns=["Symbol", "Open time"]):
+                        if batch.num_rows:
+                            bounds = pc.min_max(batch.column("Open time")).as_py()
+                            opens.extend((bounds["min"], bounds["max"]))
+                            for group in pc.value_counts(batch.column("Symbol")).to_pylist():
+                                exceptions[group["values"]] += group["counts"]
         r = by_dataset[key]
         symbols = {s["symbol"] for s in r} | exceptions.keys()
         if sum(exceptions.values()) != d["preserved_rows"]:

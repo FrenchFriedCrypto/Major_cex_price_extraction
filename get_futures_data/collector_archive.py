@@ -220,7 +220,7 @@ def _key_join(left, right):
     return " AND ".join(f"{left}.{col}={right}.{col}" for col in KEY_COLUMNS)
 
 
-def _validate_relation(connection, name, part, high_water, now_ms, config):
+def _validate_relation(connection, name, part, high_water, now_ms, config, *, unique_keys_proven=False):
     """Validate canonical rows and exact membership in verified coverage ranges."""
     start, end = (value * 1000 for value in part.bounds)
     settled_us = (now_ms - config.settlement_delay_seconds * 1000) * 1000
@@ -251,16 +251,15 @@ def _validate_relation(connection, name, part, high_water, now_ms, config):
     ).fetchone()
     if bad:
         raise ArchiveError(f"invalid numeric, timestamp, lifecycle or revision data in {part.key}")
-    if connection.execute(
+    if not unique_keys_proven and connection.execute(
         f"""SELECT 1 FROM {name} GROUP BY {', '.join(KEY_COLUMNS)}
             HAVING COUNT(*)>1 LIMIT 1"""
     ).fetchone():
         raise ArchiveError(f"duplicate canonical candle key in {part.key}")
     if connection.execute(
-        f"""SELECT 1 FROM {name} c WHERE NOT EXISTS (
-            SELECT 1 FROM verified_ranges v WHERE v.native_id=c."Instrument id"
+        f"""SELECT 1 FROM {name} c LEFT JOIN verified_ranges v ON v.native_id=c."Instrument id"
             AND v.lifecycle=c."Lifecycle" AND epoch_us(c."Open time")>=v.start_us
-            AND epoch_us(c."Open time")<v.end_us) LIMIT 1"""
+            AND epoch_us(c."Open time")<v.end_us WHERE v.native_id IS NULL LIMIT 1"""
     ).fetchone():
         raise ArchiveError(f"candle outside verified coverage in {part.key}")
     return connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
