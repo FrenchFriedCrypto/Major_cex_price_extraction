@@ -25,7 +25,7 @@ def load_module(name: str, path: Path):
 
 hyperliquid = load_module(
     "rate_limit_test_hyperliquid",
-    FUTURES_DIR / "deprecated" / "01_futures_hyperliquid.py",
+    FUTURES_DIR / "01_futures_hyperliquid.py",
 )
 
 
@@ -102,7 +102,7 @@ class HyperliquidRateLimitTests(unittest.TestCase):
             return []
 
         with (
-            patch.object(hyperliquid, "HYPERLIQUID_RATE_LIMITER", FakeLimiter()),
+            patch.object(hyperliquid, "get_exchange_rate_limiter", return_value=FakeLimiter()),
             patch.object(hyperliquid, "request_json", fake_request_json),
         ):
             result = hyperliquid.post_info({"type": "candleSnapshot"}, request_weight=104)

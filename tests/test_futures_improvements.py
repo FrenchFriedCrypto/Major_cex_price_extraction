@@ -31,7 +31,7 @@ def load_module(name: str, path: Path):
 bitget = load_module("improvements_bitget", FUTURES_DIR / "01_futures_bitget.py")
 hyperliquid = load_module(
     "improvements_hyperliquid",
-    FUTURES_DIR / "deprecated" / "01_futures_hyperliquid.py",
+    FUTURES_DIR / "01_futures_hyperliquid.py",
 )
 collector_runner = load_module(
     "improvements_collector_runner",
@@ -223,7 +223,7 @@ class SharedRateLimiterTests(unittest.TestCase):
                 return payload
 
             with (
-                patch.object(hyperliquid, "HYPERLIQUID_RATE_LIMITER", limiter),
+                patch.object(hyperliquid, "get_exchange_rate_limiter", return_value=limiter),
                 patch.object(hyperliquid, "request_json", fake_request_json),
             ):
                 result = hyperliquid.post_info(
