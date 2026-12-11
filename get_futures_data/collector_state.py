@@ -333,6 +333,17 @@ class Registry:
 
     @contextmanager
     def transaction(self):
+        if self.db.in_transaction:
+            # A batch of validated hot-store windows can commit as one unit.
+            self.db.execute("SAVEPOINT registry_window")
+            try:
+                yield
+            except BaseException:
+                self.db.execute("ROLLBACK TO registry_window")
+                raise
+            finally:
+                self.db.execute("RELEASE registry_window")
+            return
         self.db.execute("BEGIN IMMEDIATE")
         try:
             yield

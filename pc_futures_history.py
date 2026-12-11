@@ -61,19 +61,42 @@ def published(root):
     return manifest
 
 
-def accepted_baseline(root):
-    manifest = published(root)
+def pc_snapshots(root):
+    """Read the current PC archive and the frozen migration used for VM receipts."""
+    active = published(root)
     with closing(read_state(root)) as db:
         db.execute("BEGIN")
         state = db.execute("SELECT status,verified_ms,baseline_snapshot_id FROM migration_state").fetchone()
-        if (not state or state[0] != "activated" or state[1] is None
-                or state[2] != manifest["snapshot_id"] or manifest["high_water_revision"] != 0):
+        if not state or state[0] != "activated" or state[1] is None or not state[2]:
             raise ValueError("PC baseline must be an independently verified, activated, frozen migration")
+        manifest = (active if state[2] == active["snapshot_id"] else
+                    json.loads((root / snapshot_relative(state[2])).read_bytes()))
         archived = db.execute("SELECT manifest_json FROM archive_snapshots WHERE snapshot_id=?", (state[2],)).fetchone()
-        if (not archived or json.loads(archived[0]) != manifest or
-                db.execute("SELECT revision FROM candle_revision WHERE singleton=1").fetchone() != (0,)):
+        if not archived or json.loads(archived[0]) != manifest or manifest["high_water_revision"] != 0:
             raise ValueError("PC catalog differs from the frozen migration")
-        series = coverage_series(db)
+        if db.execute("SELECT revision FROM candle_revision WHERE singleton=1").fetchone() == (0,):
+            if manifest != active:
+                raise ValueError("Unexpected publication from frozen migration")
+            series = coverage_series(db)
+        else:
+            pins = []
+            for table in ("pc_monthly_reconciliation", "pc_daily_start_reconciliation"):
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                    pin = db.execute(f"SELECT series_json,series_sha256 FROM {table} WHERE baseline=?",
+                                     (state[2],)).fetchone()
+                    if pin:
+                        pins.append(pin)
+            if not pins or any(pin != pins[0] for pin in pins):
+                raise ValueError("PC archive has no consistent frozen coverage for its migration")
+            pinned = pins[0]
+            recorded = db.execute("SELECT manifest_json FROM archive_snapshots WHERE snapshot_id=?",
+                                  (active["snapshot_id"],)).fetchone()
+            if (not pinned or not recorded or json.loads(recorded[0]) != active or
+                    active.get("legacy_preservation", {}).get("baseline_snapshot_id") != state[2]):
+                raise ValueError("PC publication differs from its recorded migration lineage")
+            series = json.loads(pinned[0])
+            if checksum(series) != pinned[1]:
+                raise ValueError("Frozen PC coverage checksum differs")
     totals = defaultdict(int)
     for s in series:
         totals[s["exchange"], s["interval"]] += sum(candle_count(s["interval"], a, b) for a,b in s["ranges"])
@@ -82,7 +105,44 @@ def accepted_baseline(root):
         expected[p["exchange"], p["interval"]] += p["row_count"]
     if any(totals[k] != expected[k] for k in set(totals) | set(expected)):
         raise ValueError("PC coverage does not match baseline candle counts")
+    return active, manifest, series
+
+
+def accepted_baseline(root):
+    _, manifest, series = pc_snapshots(root)
     return manifest, series
+
+
+def active_snapshot_summary(active):
+    counts = defaultdict(int)
+    for p in active["partitions"]:
+        counts[f"{p['exchange']}/{p['interval']}"] += p["row_count"]
+    preservation = active.get("legacy_preservation", {})
+    preserved = defaultdict(int)
+    for p in preservation.get("partitions", []):
+        preserved[f"{p['exchange']}/{p['interval']}"] += p["row_count"]
+    return {"snapshot_id": active["snapshot_id"], "rows_by_dataset": dict(counts),
+            "preserved_rows": sum(preserved.values()), "preserved_rows_by_dataset": dict(preserved),
+            "discarded_rows": preservation.get("discarded_rows", 0)}
+
+
+def retired_preservation_record(root, active, baseline_id):
+    """Read pinned historical source statistics after explicitly retired Parquet files."""
+    if not active:
+        return None
+    relative = f"legacy/metadata/retired-legacy-futures-{baseline_id}.json"
+    item = next((f for f in active.get("legacy_preservation", {}).get("metadata_files", [])
+                 if f["path"] == relative), None)
+    if item is None:
+        return None
+    path = safe_destination(root, relative)
+    if path.stat().st_size != item["size_bytes"] or file_sha256(path) != item["sha256"]:
+        raise ValueError("Retired legacy source statistics differ from committed evidence")
+    result = json.loads(path.read_bytes())
+    if (result["baseline_snapshot_id"] != baseline_id or result["retired_path"] != "legacy/futures"
+            or active["legacy_preservation"]["preserved_rows"] != 0 or not result["permanently_deleted"]):
+        raise ValueError("Invalid legacy retirement record")
+    return result
 
 
 def receipt(root):
@@ -154,8 +214,13 @@ def catalog(root, output, binance=None, mirror=DEFAULT_MIRROR):
     report = json.loads((root / "metadata/migration_report.json").read_bytes())
     inventory = report["inventory"]
     check_inventory(inventory)
-    with closing(read_state(root)) as db:
-        series = coverage_series(db)
+    active = None
+    if report["status"] == "activated":
+        active, _, series = pc_snapshots(root)
+    else:
+        with closing(read_state(root)) as db:
+            series = coverage_series(db)
+    retirement = retired_preservation_record(root, active, report["baseline_snapshot_id"])
     by_dataset = defaultdict(list)
     for s in series:
         by_dataset[s["exchange"] + "/" + s["interval"]].append(s)
@@ -172,7 +237,7 @@ def catalog(root, output, binance=None, mirror=DEFAULT_MIRROR):
             for f in part["verified_files"]:
                 opens.extend(datetime.fromtimestamp(f[n] / 1000000, timezone.utc)
                              for n in ("min_open_us", "max_open_us"))
-            for f in part["preservation_files"]:
+            for f in ([] if retirement else part["preservation_files"]):
                 with pq.ParquetFile(safe_destination(root, f["path"])) as pf:
                     for batch in pf.iter_batches(batch_size=65536, columns=["Symbol", "Open time"]):
                         if batch.num_rows:
@@ -180,6 +245,12 @@ def catalog(root, output, binance=None, mirror=DEFAULT_MIRROR):
                             opens.extend((bounds["min"], bounds["max"]))
                             for group in pc.value_counts(batch.column("Symbol")).to_pylist():
                                 exceptions[group["values"]] += group["counts"]
+        if retirement and d["preserved_rows"]:
+            historical = retirement["historical_preservation_statistics"][key]
+            if historical["row_count"] != d["preserved_rows"]:
+                raise ValueError(f"Retired preservation row count differs for {key}")
+            exceptions.update(historical["rows_by_symbol"])
+            opens.extend(datetime.fromisoformat(historical[k]) for k in ("first_open_utc", "last_open_utc"))
         r = by_dataset[key]
         symbols = {s["symbol"] for s in r} | exceptions.keys()
         if sum(exceptions.values()) != d["preserved_rows"]:
@@ -224,6 +295,19 @@ def catalog(root, output, binance=None, mirror=DEFAULT_MIRROR):
     doc["source_rows"] = sum(r["source_rows"] for r in rows)
     lines[2:2] = [f"The inventory covers **{len(rows)} exchange/interval datasets** "
                    f"with **{doc['source_rows']:,} source rows**.", "", "## Four-exchange Parquet migration", ""]
+    if active and active["snapshot_id"] != report["baseline_snapshot_id"]:
+        doc["active_pc_snapshot"] = active_snapshot_summary(active)
+        active_total = sum(doc["active_pc_snapshot"]["rows_by_dataset"].values())
+        lines += ["", "## Current PC archive", "",
+                  f"Snapshot `{active['snapshot_id']}` contains {active_total:,} canonical candles, "
+                  f"including {active_total-report['verified_rows']:,} added since migration. "
+                  "The migration table and VM receipt describe the original baseline."]
+        if doc["active_pc_snapshot"]["discarded_rows"]:
+            lines += ["", f"The active preservation set retains {doc['active_pc_snapshot']['preserved_rows']:,} rows; "
+                      f"{doc['active_pc_snapshot']['discarded_rows']:,} original legacy rows have been explicitly discarded "
+                      "from the active archive. " + ("The original legacy Parquet generations have been permanently retired; historical migration statistics are pinned in the retirement receipt. Raw DuckDB sources remain available." if retirement else "The frozen migration remains intact.")]
+    if retirement:
+        doc["legacy_futures_retirement"] = {k: retirement[k] for k in ("baseline_snapshot_id", "retired_path", "deleted_file_count", "deleted_bytes", "permanently_deleted", "source_root", "source_files_verified")}
     vm_inventory = output / "vm-inventory.json"
     if (mirror / PUBLISHED_MANIFEST).is_file():
         current = published(mirror)
@@ -265,7 +349,7 @@ def parquet_sql(root, files):
 def history_view(db, baseline, mirror, exchange, interval):
     """Bind one logical dataset to the current immutable local and mirrored file sets."""
     baseline, mirror = baseline.resolve(), mirror.resolve()
-    base, _ = accepted_baseline(baseline)
+    base, _, _ = pc_snapshots(baseline)
     remote = None
     if (mirror / PUBLISHED_MANIFEST).exists():
         remote = published(mirror)
@@ -279,19 +363,25 @@ def _bind_history(db, baseline, mirror, base, remote, exchange, interval, *, bui
         return {(p["year"], p["month"]): p["files"] for p in (manifest or {}).get("partitions", [])
                 if (p["exchange"], p["interval"]) == (exchange, interval) and p["files"]}
     local, vm = months(base), months(remote)
-    if remote and remote.get("legacy_preservation", {}).get("baseline_snapshot_id") == base["snapshot_id"]:
-        local = {}  # The VM snapshot already supersedes this entire baseline.
+    origin = base.get("legacy_preservation", {}).get("baseline_snapshot_id", base["snapshot_id"])
+    same_origin = remote and remote.get("legacy_preservation", {}).get("baseline_snapshot_id") == origin
+    if same_origin:
+        changed = {(p["year"], p["month"]) for p in base["partitions"]
+                   if (p["exchange"], p["interval"]) == (exchange, interval) and p["high_water_revision"] > 0}
+        local = {month: files for month, files in local.items() if month in changed}
     aliases = {}
     if remote and local:
         path = safe_destination(mirror, f"metadata/pc-aliases/{remote['snapshot_id']}.json")
         if path.is_file():
             doc = json.loads(path.read_bytes())
-            if (doc["baseline"], doc["snapshot"]) == (base["snapshot_id"], remote["snapshot_id"]):
+            if (doc["baseline"], doc["snapshot"]) == (origin, remote["snapshot_id"]):
                 aliases = {s: n for ex, s, n in doc["rows"] if ex == exchange}
     if aliases:
         db.register("pc_aliases", pa.table({"legacy": list(aliases), "native": list(aliases.values())}))
     def pc_sql(files):
         sql = parquet_sql(baseline, files)
+        if same_origin:
+            sql = f'SELECT * FROM ({sql}) WHERE "Revision">0'
         if aliases:
             sql = (f'SELECT pc.* REPLACE (coalesce(a.native, pc."Instrument id") AS "Instrument id") '
                    f'FROM ({sql}) pc LEFT JOIN pc_aliases a ON pc."Instrument id"=a.legacy')
@@ -305,7 +395,7 @@ def _bind_history(db, baseline, mirror, base, remote, exchange, interval, *, bui
         old = [f for f in old if f["sha256"] not in new_hashes]
         if old and new:
             part = Partition(exchange, interval, *month)
-            signature = checksum([1, part.key, [f["sha256"] for f in old],
+            signature = checksum([2 if same_origin else 1, part.key, [f["sha256"] for f in old],
                                   [f["sha256"] for f in new], aliases])
             marker = cache / "partitions" / (signature + ".json")
             if marker.is_file():
@@ -351,7 +441,7 @@ def _bind_history(db, baseline, mirror, base, remote, exchange, interval, *, bui
 def consolidate(baseline, mirror):
     """Materialize only mixed-source UTC months. Immutable inputs identify reusable output."""
     baseline, mirror = baseline.resolve(), mirror.resolve()
-    base, _ = accepted_baseline(baseline)
+    base, _, _ = pc_snapshots(baseline)
     if not (mirror / PUBLISHED_MANIFEST).is_file():
         return 0
     remote = published(mirror)

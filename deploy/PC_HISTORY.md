@@ -87,3 +87,17 @@ Python callers can use `with pc_futures_history.open_history(exchange, interval)
 ```
 
 Python callers can use `pc_futures_history.history_view(connection, baseline_path, mirror_path, exchange, interval)` and query `candles`. A VM snapshot descended from the PC baseline takes precedence as a complete manifest. For independent archives, matching instrument ID, lifecycle and open time identify an overlap within the exchange and interval. The VM row wins so corrections appear once. A unique provider alias with a matching declared listing time maps a legacy ID to the VM ID. Distinct unresolved IDs remain visible separately. Preserved rows are available through the migration report and the manifests' `legacy_preservation` sections.
+
+### Permanent retirement of resolved legacy Parquet
+
+Once all preserved candle records have been explicitly resolved and the current
+manifest has zero active legacy candle partitions, the operator may permanently
+retire `legacy/futures/`. `retire_resolved_legacy_futures.py` verifies the raw
+source inventory and active references before deletion, records historical
+statistics and file fingerprints in a committed retirement receipt, and
+full-hash verifies the active archive afterward. The catalog continues to
+report the original migration figures using the pinned retirement statistics.
+The frozen manifest itself is not rewritten; its old legacy file references
+are no longer directly verifiable. The original raw DuckDB files and WALs
+must remain available for any future regeneration. `legacy/metadata/`, the
+canonical `futures/` directory and active snapshot manifests must be retained.

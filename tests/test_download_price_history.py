@@ -264,6 +264,20 @@ class DownloaderTests(unittest.TestCase):
         self.assertEqual(self.local_committed(),second)
         self.assertIn("  Unchanged: 1",self.messages)
 
+    def test_explicit_legacy_discard_preserves_original_migration_totals(self):
+        canonical = self.committed_file("a"*32,b"canonical")
+        legacy = self.committed_file("b"*32,b"legacy",legacy=True)
+        preservation = {"format_version":1,"baseline_snapshot_id":"1"*32,"source_rows":5,
+            "verified_rows_at_migration":1,"preserved_rows":1,"discarded_rows":3,
+            "partitions":[{"exchange":"bybit","interval":"5m","year":2026,"month":11,
+                            "row_count":1,"files":[legacy]}],"metadata_files":[]}
+        manifest = self.committed_snapshot("2"*32,[canonical],1,preservation=preservation)
+        self.assertEqual(downloader.manifest_files(manifest),[canonical,legacy])
+        for invalid in (-1,True,2):
+            manifest["legacy_preservation"]["discarded_rows"]=invalid
+            with self.assertRaisesRegex(ValueError,"Legacy preservation totals disagree"):
+                downloader.manifest_files(manifest)
+
     def test_stale_fallback_reports_age_and_refuses_downgrade(self):
         first=self.committed_snapshot("1"*32,[self.committed_file("a"*32,b"first")],1)
         self.assertEqual(self.sync("--snapshot-timeout","0"),2)

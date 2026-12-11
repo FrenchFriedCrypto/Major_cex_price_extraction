@@ -256,9 +256,11 @@ def manifest_files(manifest, *, include_preserved=True):
             seen.add(key)
         for info in preservation["metadata_files"]:
             add(info, "legacy/metadata/", parquet=False)
-        if (sum(p["row_count"] for p in preservation["partitions"]) != preservation.get("preserved_rows")
+        discarded = preservation.get("discarded_rows", 0)
+        if (type(discarded) is not int or discarded < 0
+                or sum(p["row_count"] for p in preservation["partitions"]) != preservation.get("preserved_rows")
                 or preservation.get("source_rows") !=
-                preservation.get("verified_rows_at_migration", -1) + preservation.get("preserved_rows", -1)):
+                 preservation.get("verified_rows_at_migration", -1) + preservation.get("preserved_rows", -1) + discarded):
             raise ValueError("Legacy preservation totals disagree")
     return result
 
