@@ -316,7 +316,7 @@ class RefreshResult:
 
 
 class Registry:
-    def __init__(self, path: Path, *, read_only=False):
+    def __init__(self, path: Path, *, read_only=False, allow_trim_recovery=False):
         path = Path(path).resolve()
         if read_only:
             self.db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None)
@@ -331,6 +331,11 @@ class Registry:
             if version not in ({1, 2, 3, 4} if read_only else {0, 1, 2, 3, 4}):
                 raise ValueError(f"unsupported collector state schema version {version}")
             if not read_only:
+                if version >= 2 and not allow_trim_recovery:
+                    current = self.db.execute("""SELECT manifest_json FROM archive_snapshots s
+                        JOIN archive_state a ON a.current_snapshot_id=s.snapshot_id""").fetchone()
+                    if current and json.loads(current[0]).get("manifest_version") != 1:
+                        raise ValueError("Read-only HTF trim archive cannot be opened for collector writes")
                 self.db.execute("PRAGMA journal_mode = WAL")
                 self.db.execute("PRAGMA synchronous = FULL")
                 self.db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA +

@@ -883,7 +883,7 @@ def sync_committed(incoming, outgoing, args, connection_identity, listing, progr
     cache_path = safe_destination(root, SNAPSHOT_CACHE_NAME)
     remote = {**connection_identity, "root": listing["root"]}
     downloaded = unchanged = planned = transferred = failures = 0
-    with (contextlib.nullcontext() if args.dry_run else local_lock(root)):
+    with (contextlib.nullcontext() if args.dry_run else local_lock(root)), contextlib.ExitStack() as stack:
         cache = {"version": 1, "remote": remote, "files": {}}
         if cache_path.exists():
             cache = json.loads(cache_path.read_bytes())
@@ -908,14 +908,16 @@ def sync_committed(incoming, outgoing, args, connection_identity, listing, progr
         aliases = None
         if args.pc_baseline:
             from pc_futures_history import accepted_baseline
+            from retained_file_store import RetainedFileStore
             baseline = args.pc_baseline.resolve()
             if args.dry_run:
                 baseline_manifest, _ = accepted_baseline(baseline)
             else:
                 baseline_manifest, rows = register_pc_history(incoming, outgoing, baseline, progress)
                 aliases = {"baseline": baseline_manifest["snapshot_id"], "snapshot": snapshot_id, "rows": rows}
-            baseline_files = {f["sha256"]: safe_destination(baseline, f["path"])
-                              for f in manifest_files(baseline_manifest)}
+            baseline_store=stack.enter_context(RetainedFileStore(baseline))
+            baseline_files = {f["sha256"]: f for f in manifest_files(baseline_manifest)
+                              if baseline_store.available(f)}
         previous_hashes = {f["path"]: f["sha256"] for f in manifest_files(previous)} if previous else {}
         for index, info in enumerate(files, 1):
             relative, target = info["path"], destinations[info["path"]]
@@ -938,7 +940,14 @@ def sync_committed(incoming, outgoing, args, connection_identity, listing, progr
                     raise ValueError("Unmanaged file conflicts with immutable generation; choose another --local-dir")
                 if not args.force and expected_hash in baseline_files:
                     if not args.dry_run:
-                        reuse_baseline_file(baseline_files[expected_hash], target, info)
+                        source_info=baseline_files[expected_hash]
+                        if source_info["size_bytes"]!=info["size_bytes"]:
+                            raise ValueError("PC baseline checksum has conflicting size")
+                        source=baseline_store.local_path(source_info)
+                        if source.is_file():
+                            reuse_baseline_file(source, target, info)
+                        else:
+                            baseline_store.copy_to(source_info,target,overwrite=True)
                         entries[relative] = {"sha256": expected_hash, "size_bytes": info["size_bytes"]}
                     reused += 1
                     continue

@@ -11,6 +11,7 @@ import re
 from collector_archive import ArchivePublisher
 from collector_archive_common import ArchiveError, safe_file, safe_legacy_file
 from futures_common import interprocess_file_lock, utc_now_ms
+from retained_file_store import load_retained_index
 
 
 def _files(manifest):
@@ -75,11 +76,15 @@ def retirement_plan(config, registry, *, now=None, min_age_days=7, retain_recent
                     known[relative] = file
                     if sid in protected:
                         retained_paths.add(relative)
-            candidates = [known[path] for path in sorted(set(known)-retained_paths)]
+            storage=load_retained_index(root,registry.db)
+            backup_paths=set((storage or {}).get("files",{}))
+            candidates = [known[path] for path in sorted(set(known)-retained_paths-backup_paths)]
             return {"retirement_enabled":False,"reason":"independent backup and controlled cutover required",
                     "current_snapshot_id":current["snapshot_id"],
                     "protected_snapshots":{sid:sorted(reasons) for sid,reasons in protected.items()},
                     "candidate_snapshots":sorted(set(snapshots)-set(protected)),
-                    "candidate_files":candidates,"candidate_bytes":sum(f["size_bytes"] for f in candidates)}
+                    "candidate_files":candidates,"candidate_bytes":sum(f["size_bytes"] for f in candidates),
+                    "backup_backed_files":len(backup_paths),
+                    "backup_backed_bytes":sum(known[p]["size_bytes"] for p in backup_paths if p in known)}
         finally:
             registry.db.rollback()

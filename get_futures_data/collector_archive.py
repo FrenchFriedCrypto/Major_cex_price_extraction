@@ -27,6 +27,7 @@ from collector_archive_common import (
     check_preservation,
 )
 from collector_state import Registry, latest_refresh_due_ms
+from htf_trim_format import TRIM_VERSION, validate_trim_manifest, validate_gap_fill_manifest
 from futures_common import INTERVAL_MS, utc_now_ms
 
 
@@ -432,7 +433,9 @@ class ArchivePublisher:
         return self.root / "metadata" / "snapshots" / f"{snapshot_id}.json"
 
     def _verify_files(self, manifest, *, full_hash):
-        if manifest["manifest_version"] != MANIFEST_VERSION:
+        if manifest["manifest_version"] == TRIM_VERSION:
+            validate_trim_manifest(manifest)
+        elif manifest["manifest_version"] != MANIFEST_VERSION:
             raise ArchiveError("unsupported published manifest version")
         paths, keys = set(), set()
         for partition in manifest["partitions"]:
@@ -440,8 +443,10 @@ class ArchivePublisher:
             if part.key in keys:
                 raise ArchiveError("duplicate logical partition in manifest")
             keys.add(part.key)
+            reconstructed = (partition.get("reconstructible_rows", 0)
+                             if manifest["manifest_version"] == TRIM_VERSION else 0)
             if (sum(file["row_count"] for file in partition["files"]) != partition["row_count"]
-                    or partition["row_count"] != partition["coverage"]["verified_rows"]):
+                    or partition["row_count"] + reconstructed != partition["coverage"]["verified_rows"]):
                 raise ArchiveError("manifest row count differs from files")
             start, end = (ms * 1000 for ms in part.bounds)
             for file in partition["files"]:
@@ -498,6 +503,16 @@ class ArchivePublisher:
                     for p in manifest["partitions"]} if manifest else {}
         if catalog != expected:
             raise ArchiveError("active partition catalog differs from committed snapshot")
+        if manifest and manifest["manifest_version"] == TRIM_VERSION:
+            source_id = manifest["htf_trim"]["source_snapshot_id"]
+            row = db.execute("SELECT manifest_json FROM archive_snapshots WHERE snapshot_id=?",
+                             (source_id,)).fetchone()
+            if not row:
+                raise ArchiveError("Trim source snapshot missing from catalog")
+            source = json.loads(row[0])
+            if self._snapshot_path(source_id).read_bytes() != json_bytes(source):
+                raise ArchiveError("Trim source immutable manifest differs from catalog")
+            validate_trim_manifest(manifest, source)
 
     def is_due(self, now_ms, *, consolidate=True):
         db = self.registry.db
@@ -538,6 +553,8 @@ class ArchivePublisher:
                     raise ArchiveError("historical migration must be verified and explicitly activated first")
                 state = _state(db)
                 previous = _current_manifest(db)
+                if previous and previous["manifest_version"] != MANIFEST_VERSION:
+                    raise ArchiveError("Read-only HTF trim archive cannot be republished by the live collector")
                 self._validate_catalog(previous, db)
                 after = previous["high_water_revision"] if previous else 0
                 high = db.execute("SELECT revision FROM candle_revision").fetchone()[0]
@@ -585,7 +602,7 @@ class ArchivePublisher:
             finally:
                 db.rollback()
 
-    def commit(self, prepared, *, migration_activation=False):
+    def commit(self, prepared, *, migration_activation=False, offline_trim=False, gap_fill_state=None):
         if prepared is None:
             return self.recover()
         manifest = prepared.manifest
@@ -593,6 +610,19 @@ class ArchivePublisher:
         old = self.recover()
         if (old["snapshot_id"] if old else None) != prepared.base_snapshot_id:
             raise ArchiveError("catalog changed during publication; discard prepared generation")
+        if offline_trim:
+            if old is None or old["manifest_version"] not in (MANIFEST_VERSION,TRIM_VERSION):
+                raise ArchiveError("HTF trim requires a committed v1/v2 PC snapshot")
+            validate_trim_manifest(manifest, old)
+            if bool(manifest["htf_trim"].get("incremental")) != (gap_fill_state is not None):
+                raise ArchiveError("Incremental VM repair must commit its coverage and revision atomically")
+        elif manifest["manifest_version"] != MANIFEST_VERSION or (old and old["manifest_version"] != MANIFEST_VERSION):
+            raise ArchiveError("Read-only HTF trim archive cannot be published by the live collector")
+        if gap_fill_state is not None:
+            if migration_activation or old is None:
+                raise ArchiveError("VM gap-fill requires an existing PC archive")
+            if not offline_trim:
+                validate_gap_fill_manifest(manifest, old)
         # Files were value-verified before rename. Check every referenced path
         # still exists before recording the generation.
         self._verify_files(manifest, full_hash=False)
@@ -614,6 +644,13 @@ class ArchivePublisher:
             if state["current_snapshot_id"] != prepared.base_snapshot_id:
                 raise ArchiveError("catalog changed during publication; discard prepared generation")
             current_revision = db.execute("SELECT revision FROM candle_revision").fetchone()[0]
+            if gap_fill_state is not None:
+                if current_revision != old["high_water_revision"]:
+                    raise ArchiveError("Unpublished revisions exist before VM gap-fill")
+                gap_fill_state(db)
+                current_revision = db.execute("SELECT revision FROM candle_revision").fetchone()[0]
+                if current_revision != manifest["high_water_revision"]:
+                    raise ArchiveError("VM gap-fill did not commit the expected revision")
             if not ((old["high_water_revision"] if old else 0)
                     <= manifest["high_water_revision"] <= current_revision):
                 raise ArchiveError("prepared snapshot has an invalid high-water revision")
@@ -687,6 +724,8 @@ class ArchivePublisher:
             "compacted_partitions": sum(bool(p["compacted"]) for p in manifest["partitions"]) if manifest else 0,
             "retained_snapshots": db.execute("SELECT COUNT(*) FROM archive_snapshots").fetchone()[0],
             "rows": sum(p["row_count"] for p in manifest["partitions"]) if manifest else 0,
+            "reconstructible_rows": sum(p.get("reconstructible_rows", 0) for p in manifest["partitions"]) if manifest else 0,
+            "logical_rows": sum(p["coverage"]["verified_rows"] for p in manifest["partitions"]) if manifest else 0,
             "partial_partitions": [
                 {k: p[k] for k in ("exchange", "interval", "year", "month", "coverage")}
                 for p in manifest["partitions"] if p["coverage"]["status"] == "partial"
@@ -713,6 +752,8 @@ class ArchivePublisher:
                 manifest = _current_manifest(db)
                 if manifest is None:
                     return None
+                if manifest["manifest_version"] != MANIFEST_VERSION:
+                    raise ArchiveError("Read-only HTF trim archive cannot prune hot rows")
                 self._validate_catalog(manifest, db)
                 content = json_bytes(manifest)
                 pinned = self._snapshot_path(manifest["snapshot_id"])

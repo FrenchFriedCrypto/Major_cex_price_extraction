@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 import time
 
-from collector_archive import ArchivePublisher
+from collector_archive import ArchivePublisher, _current_manifest
 from collector_config import load_config
 from collector_health import collector_status
 from collector_state import Registry
@@ -49,6 +49,9 @@ def preflight(config, *, verify_snapshot=False, standalone=False):
         registry.db.execute("BEGIN")
         if registry.db.execute("PRAGMA user_version").fetchone()[0] < 4:
             raise ValueError("An activated schema-v4 migration is required")
+        current = _current_manifest(registry.db)
+        if current and current["manifest_version"] != 1:
+            raise ValueError("Read-only HTF trim archive is not a live collector deployment")
         state = registry.db.execute("SELECT * FROM migration_state WHERE singleton=1").fetchone()
         if standalone and state is None:
             if any(registry.db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()

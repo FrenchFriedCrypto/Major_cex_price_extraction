@@ -4,8 +4,10 @@ import argparse
 from collections import defaultdict
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import tempfile
@@ -23,14 +25,22 @@ from download_price_history import (
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO / "get_futures_data"))
 from collector_archive import _connect, _write_generation
-from collector_archive_common import Partition, PRICE_SCHEMA, atomic_write, candle_count, check_parquet_file, json_bytes
+from collector_archive_common import (
+    ArchiveError, Partition, PRICE_SCHEMA, atomic_write, candle_count, check_parquet_file,
+    json_bytes, month_from_ms,
+)
 from collector_config import load_config
 from collector_migration import check_inventory, fingerprint
+from collector_state import Registry
+from futures_common import INTERVAL_MS, interprocess_file_lock
 from pc_history_coverage import checksum, load_ranges
+from htf_trim_format import TRIM_VERSION, physical_manifest, validate_trim_manifest
+from retained_file_store import RetainedFileStore, load_retained_index
 
 DEFAULT_BASELINE = REPO / "data/migration-full-20261202"
 DEFAULT_MIRROR = REPO / "data/data_vm"
 DEFAULT_CATALOG = REPO / "data/pc-history"
+FIVE_US = INTERVAL_MS["5m"] * 1000
 
 
 def read_state(root):
@@ -53,17 +63,18 @@ def coverage_series(db):
     return list(series.values())
 
 
-def published(root):
+def published(root, *, allow_trim=False):
     manifest = json.loads((root / PUBLISHED_MANIFEST).read_bytes())
     if manifest != json.loads((root / snapshot_relative(manifest["snapshot_id"])).read_bytes()):
         raise ValueError("Published pointer differs from its immutable manifest")
-    manifest_files(manifest)
+    manifest_files(physical_manifest(manifest) if allow_trim and
+                   manifest.get("manifest_version") == TRIM_VERSION else manifest)
     return manifest
 
 
 def pc_snapshots(root):
     """Read the current PC archive and the frozen migration used for VM receipts."""
-    active = published(root)
+    active = published(root, allow_trim=True)
     with closing(read_state(root)) as db:
         db.execute("BEGIN")
         state = db.execute("SELECT status,verified_ms,baseline_snapshot_id FROM migration_state").fetchone()
@@ -74,13 +85,33 @@ def pc_snapshots(root):
         archived = db.execute("SELECT manifest_json FROM archive_snapshots WHERE snapshot_id=?", (state[2],)).fetchone()
         if not archived or json.loads(archived[0]) != manifest or manifest["high_water_revision"] != 0:
             raise ValueError("PC catalog differs from the frozen migration")
+        storage=load_retained_index(root,db)
+        if storage:
+            frozen_info=storage.get("snapshots",{}).get(state[2],{})
+            if (storage.get("frozen_baseline_snapshot_id")!=state[2]
+                    or frozen_info.get("manifest_sha256")!=hashlib.sha256(json_bytes(manifest)).hexdigest()):
+                raise ValueError("Retained storage index differs from the frozen PC migration")
+        trimmed = active.get("manifest_version") == TRIM_VERSION
+        if trimmed:
+            source_id = active["htf_trim"]["source_snapshot_id"]
+            source = db.execute("SELECT manifest_json FROM archive_snapshots WHERE snapshot_id=?",
+                                (source_id,)).fetchone()
+            recorded = db.execute("SELECT manifest_json FROM archive_snapshots s JOIN archive_state a "
+                                  "ON a.current_snapshot_id=s.snapshot_id WHERE s.snapshot_id=?",
+                                  (active["snapshot_id"],)).fetchone()
+            if not source or not recorded or json.loads(recorded[0]) != active:
+                raise ValueError("Trimmed PC snapshot differs from committed catalog")
+            source_manifest = json.loads(source[0])
+            if source_manifest != json.loads((root / snapshot_relative(source_id)).read_bytes()):
+                raise ValueError("Trim source pin differs from committed catalog")
+            validate_trim_manifest(active, source_manifest)
         if db.execute("SELECT revision FROM candle_revision WHERE singleton=1").fetchone() == (0,):
-            if manifest != active:
+            if manifest != active and not (trimmed and source_manifest == manifest):
                 raise ValueError("Unexpected publication from frozen migration")
             series = coverage_series(db)
         else:
             pins = []
-            for table in ("pc_monthly_reconciliation", "pc_daily_start_reconciliation"):
+            for table in ("pc_monthly_reconciliation", "pc_daily_start_reconciliation", "pc_trim_frozen_coverage"):
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                     pin = db.execute(f"SELECT series_json,series_sha256 FROM {table} WHERE baseline=?",
                                      (state[2],)).fetchone()
@@ -114,14 +145,18 @@ def accepted_baseline(root):
 
 
 def active_snapshot_summary(active):
-    counts = defaultdict(int)
+    counts, physical = defaultdict(int), defaultdict(int)
     for p in active["partitions"]:
-        counts[f"{p['exchange']}/{p['interval']}"] += p["row_count"]
+        key = f"{p['exchange']}/{p['interval']}"
+        counts[key] += p["coverage"]["verified_rows"]
+        physical[key] += p["row_count"]
     preservation = active.get("legacy_preservation", {})
     preserved = defaultdict(int)
     for p in preservation.get("partitions", []):
         preserved[f"{p['exchange']}/{p['interval']}"] += p["row_count"]
     return {"snapshot_id": active["snapshot_id"], "rows_by_dataset": dict(counts),
+            "physical_rows_by_dataset": dict(physical),
+            "reconstructible_rows": sum(counts.values()) - sum(physical.values()),
             "preserved_rows": sum(preserved.values()), "preserved_rows_by_dataset": dict(preserved),
             "discarded_rows": preservation.get("discarded_rows", 0)}
 
@@ -147,13 +182,60 @@ def retired_preservation_record(root, active, baseline_id):
 
 def receipt(root):
     manifest, series = accepted_baseline(root)
-    for f in manifest_files(manifest, include_preserved=False):
-        path = safe_destination(root, f["path"])
-        if path.stat().st_size != f["size_bytes"] or file_sha256(path) != f["sha256"]:
-            raise ValueError(f"PC baseline file changed: {path}")
+    # The original baseline remains byte-for-byte verifiable even when
+    # an obsolete canonical generation has moved to a verified backup ZIP.
+    with RetainedFileStore(root) as store:
+        for f in manifest_files(manifest, include_preserved=False):
+            store.verify(f)
     doc = {"version": 1, "baseline": manifest["snapshot_id"], "series": series, "sha256": checksum(series)}
     load_ranges(doc)
     return doc, manifest
+
+
+def restore_snapshot(root, snapshot_id):
+    """Restore missing canonical files from indexed ZIPs without switching snapshots."""
+    root = Path(root).resolve()
+    pinned = safe_destination(root, snapshot_relative(snapshot_id))
+    state = root / "metadata/state.sqlite"
+    if not state.is_file():
+        raise ArchiveError("Missing PC archive catalog")
+    with (
+        interprocess_file_lock(state.with_suffix(".writer.lock"), timeout_seconds=0),
+        interprocess_file_lock(root / "metadata/.snapshot-retirement.lock", timeout_seconds=0),
+        Registry(state, read_only=True) as registry,
+    ):
+        index = load_retained_index(root, registry.db)
+        if not index or snapshot_id not in index["snapshots"]:
+            raise ArchiveError("Snapshot is not registered in the committed retained storage index")
+        row = registry.db.execute("SELECT manifest_json FROM archive_snapshots WHERE snapshot_id=?",
+                                  (snapshot_id,)).fetchone()
+        if not row:
+            raise ArchiveError("Retained snapshot is absent from the catalog")
+        manifest = json.loads(row[0])
+        raw = json_bytes(manifest)
+        if (manifest["snapshot_id"] != snapshot_id or pinned.read_bytes() != raw
+                or hashlib.sha256(raw).hexdigest() != index["snapshots"][snapshot_id]["manifest_sha256"]):
+            raise ArchiveError("Retained snapshot differs from immutable catalog")
+        if manifest["manifest_version"] == TRIM_VERSION:
+            manifest = physical_manifest(manifest)
+        manifest_files(manifest, include_preserved=False)
+        restored = 0
+        with RetainedFileStore(root, index) as store:
+            for p in manifest["partitions"]:
+                part = Partition(p["exchange"], p["interval"], p["year"], p["month"])
+                for info in p["files"]:
+                    relative = info["path"]
+                    match = re.search(r"([0-9a-f]{32})-(\d{4,})\.parquet$", relative)
+                    path = safe_destination(root, relative)
+                    if (not match or part.relative_file(match[1], int(match[2])).as_posix() != relative
+                            or path.resolve() != path):
+                        raise ArchiveError(f"Unsafe generation target: {relative}")
+                    if path.exists():
+                        store.verify(info)
+                    else:
+                        store.copy_to(info, path)
+                        restored += 1
+        return restored
 
 
 def binance_inventory(directory):
@@ -299,13 +381,29 @@ def catalog(root, output, binance=None, mirror=DEFAULT_MIRROR):
         doc["active_pc_snapshot"] = active_snapshot_summary(active)
         active_total = sum(doc["active_pc_snapshot"]["rows_by_dataset"].values())
         lines += ["", "## Current PC archive", "",
-                  f"Snapshot `{active['snapshot_id']}` contains {active_total:,} canonical candles, "
+                  f"Snapshot `{active['snapshot_id']}` contains {active_total:,} logical canonical candles, "
                   f"including {active_total-report['verified_rows']:,} added since migration. "
                   "The migration table and VM receipt describe the original baseline."]
+        if doc["active_pc_snapshot"]["reconstructible_rows"]:
+            lines += [f"{doc['active_pc_snapshot']['reconstructible_rows']:,} candles are reconstructed from 5m; "
+                      "the remaining logical candles are stored physically. The frozen baseline remains protected."]
         if doc["active_pc_snapshot"]["discarded_rows"]:
             lines += ["", f"The active preservation set retains {doc['active_pc_snapshot']['preserved_rows']:,} rows; "
                       f"{doc['active_pc_snapshot']['discarded_rows']:,} original legacy rows have been explicitly discarded "
                       "from the active archive. " + ("The original legacy Parquet generations have been permanently retired; historical migration statistics are pinned in the retirement receipt. Raw DuckDB sources remain available." if retirement else "The frozen migration remains intact.")]
+    if active:
+        storage=load_retained_index(root)
+        if storage:
+            doc["retained_canonical_storage"]={
+                "storage_id":storage["storage_id"],
+                "frozen_baseline_snapshot_id":storage["frozen_baseline_snapshot_id"],
+                "backup_files":len(storage["files"]),
+                "backup_bytes":sum(f["size_bytes"] for f in storage["files"].values()),
+                "backups":storage["backups"],
+            }
+            lines += ["", "## Retained canonical generations", "",
+                      f"{len(storage['files']):,} obsolete immutable files are recoverable from verified backup ZIPs. "
+                      "The frozen baseline ID and receipt remain unchanged; restore a retained snapshot before use as a local physical dataset."]
     if retirement:
         doc["legacy_futures_retirement"] = {k: retirement[k] for k in ("baseline_snapshot_id", "retired_path", "deleted_file_count", "deleted_bytes", "permanently_deleted", "source_root", "source_files_verified")}
     vm_inventory = output / "vm-inventory.json"
@@ -346,6 +444,133 @@ def parquet_sql(root, files):
     return f"SELECT * FROM read_parquet([{literals}], hive_partitioning=false)"
 
 
+def _reconstruction_grid(interval):
+    """DuckDB expressions for the UTC bucket, end and distinct aligned 5m opens."""
+    day_us = INTERVAL_MS["1d"] * 1000
+    if interval == "1M":
+        step = "1 month"
+        bucket = "epoch_us(date_trunc('month', make_timestamp(ts)))"
+        end = "epoch_us(make_timestamp(k.start_us) + INTERVAL '1 month')"
+        max_slots = 31 * day_us // FIVE_US
+    else:
+        width = INTERVAL_MS[interval] * 1000
+        step = f"{width} microseconds"
+        # Weeks start on Monday, three days before the Unix epoch.
+        offset = 3 * day_us if interval == "1w" else 0
+        bucket = f"(((ts + {offset}) // {width}) * {width} - {offset})"
+        end = f"(k.start_us + {width})"
+        max_slots = width // FIVE_US
+    # A duplicate must never compensate for a missing slot in the same window.
+    slot = f"((ts - {bucket}) // {FIVE_US})"
+    bits = (f"bit_or(1::UBIGINT << {slot})" if max_slots <= 64 else
+            f"bitstring_agg(CAST({slot} AS INTEGER), 0, {max_slots - 1})")
+    slots = f"bit_count({bits} FILTER (WHERE ts % {FIVE_US} = 0))"
+    return step, bucket, end, slots
+
+
+def reconstructed_partition_sql(root, manifest, part):
+    """Recreate only explicitly omitted keys, without filling existing gaps.
+
+    Ranges preserve symbol, lifecycle, revision and the original close-time
+    convention; price and volume come from the pinned 5m generation.
+    """
+    tf = part["interval"]
+    # A weekly or three-day range can extend into the following UTC month.
+    ranges = part["reconstruction_ranges"]
+    first = month_from_ms(min(r[-2] for r in ranges) // 1000)
+    last = month_from_ms((max(r[-1] for r in ranges) - 1) // 1000)
+    five = [f for p in manifest["partitions"]
+            if (p["exchange"], p["interval"]) == (part["exchange"], "5m")
+            and first <= (p["year"], p["month"]) <= last for f in p["files"]]
+    if not five:
+        raise ValueError("HTF reconstruction has no pinned 5m files")
+    def literal(v):
+        return "'" + v.replace("'", "''") + "'" if isinstance(v, str) else str(v)
+    values = ",".join("(" + ",".join(map(literal, r)) + ")" for r in ranges)
+    step, bucket, end, slots = _reconstruction_grid(tf)
+    # Aggregate each month once, then join exact original key membership.
+    # The apply verification proves these windows; also fail on missing windows
+    # instead of emitting a partial candle if files are no longer intact.
+    return f"""
+        WITH spans(id,lifecycle,symbol,revision,offset_us,begin_us,end_us) AS (VALUES {values}),
+        keys AS (
+            SELECT id,lifecycle,symbol,revision,offset_us,epoch_us(g.ts) AS start_us
+            FROM spans, LATERAL generate_series(make_timestamp(begin_us),
+                make_timestamp(end_us)-INTERVAL 1 MICROSECOND, INTERVAL '{step}') g(ts)
+        ), lower_rows AS (
+            SELECT "Instrument id" AS id,"Lifecycle" AS lifecycle,
+                   epoch_us("Open time") AS ts,"Open" AS o,"High" AS h,
+                   "Low" AS l,"Close" AS c,"Volume" AS v
+            FROM ({parquet_sql(root, five)})
+            WHERE "Open time" >= (SELECT make_timestamptz(min(begin_us)) FROM spans)
+              AND "Open time" < (SELECT make_timestamptz(max(end_us)) FROM spans)
+              AND ("Instrument id","Lifecycle") IN (SELECT id,lifecycle FROM spans)
+        ), buckets AS (
+            SELECT id,lifecycle,{bucket} AS start_us,count(*) AS n,
+                   {slots} AS slots,
+                   arg_min(o,ts) AS o,max(h) AS h,min(l) AS l,arg_max(c,ts) AS c,fsum(v) AS v
+            FROM lower_rows GROUP BY 1,2,3
+        )
+        SELECT k.symbol AS "Symbol",make_timestamptz(k.start_us) AS "Open time",
+               b.o AS "Open",
+               b.h AS "High", b.l AS "Low", b.c AS "Close", b.v AS "Volume",
+               make_timestamptz({end}-k.offset_us) AS "Close time",
+               k.id AS "Instrument id",k.lifecycle::BIGINT AS "Lifecycle",k.revision::BIGINT AS "Revision"
+        FROM keys k LEFT JOIN buckets b USING(id,lifecycle,start_us)
+        WHERE CASE WHEN coalesce(b.n=({end}-k.start_us)//{FIVE_US} AND b.n=b.slots,false)
+                    THEN true ELSE error('Invalid pinned 5m coverage for omitted HTF candle') END
+    """
+
+
+def _bind_trimmed_history(db, baseline, mirror, base, remote, exchange, interval):
+    local = {(p["year"], p["month"]): p for p in base["partitions"]
+             if (p["exchange"], p["interval"]) == (exchange, interval)
+             and (p["files"] or p.get("reconstruction_ranges"))}
+    vm = {(p["year"], p["month"]): p["files"] for p in (remote or {}).get("partitions", [])
+          if (p["exchange"], p["interval"]) == (exchange, interval) and p["files"]}
+    origin = base.get("legacy_preservation", {}).get("baseline_snapshot_id", base["snapshot_id"])
+    same_origin = remote and remote.get("legacy_preservation", {}).get("baseline_snapshot_id") == origin
+    if same_origin:
+        local = {month: p for month, p in local.items() if p["high_water_revision"] > 0}
+    aliases = {}
+    if remote and local:
+        path = safe_destination(mirror, f"metadata/pc-aliases/{remote['snapshot_id']}.json")
+        if path.is_file():
+            doc = json.loads(path.read_bytes())
+            if (doc["baseline"], doc["snapshot"]) == (origin, remote["snapshot_id"]):
+                aliases = {s: n for ex,s,n in doc["rows"] if ex == exchange}
+    if aliases:
+        db.register("pc_aliases", pa.table({"legacy": list(aliases), "native": list(aliases.values())}))
+    queries = []
+    for month in sorted(local.keys() | vm.keys()):
+        p, new = local.get(month), vm.get(month)
+        old_sql = []
+        if p:
+            if p["files"]:
+                old_sql.append(parquet_sql(baseline, p["files"]))
+            if p.get("reconstruction_ranges"):
+                old_sql.append("(" + reconstructed_partition_sql(baseline, base, p) + ")")
+        pc = " UNION ALL ".join(old_sql)
+        if pc and same_origin:
+            pc = f'SELECT * FROM ({pc}) WHERE "Revision">0'
+        if pc and aliases:
+            pc = (f'SELECT pc.* REPLACE (coalesce(a.native, pc."Instrument id") AS "Instrument id") '
+                  f'FROM ({pc}) pc LEFT JOIN pc_aliases a ON pc."Instrument id"=a.legacy')
+        if pc and new:
+            vm_sql = parquet_sql(mirror, new)
+            queries.append(f'SELECT pc.* FROM ({pc}) pc ANTI JOIN ({vm_sql}) vm '
+                           f'USING ("Instrument id","Lifecycle","Open time") UNION ALL {vm_sql}')
+        elif pc:
+            queries.append(pc)
+        elif new:
+            queries.append(parquet_sql(mirror, new))
+    if not queries:
+        db.register("empty_candles", pa.Table.from_batches([], schema=PRICE_SCHEMA))
+        queries.append("SELECT * FROM empty_candles")
+    db.execute("CREATE OR REPLACE TEMP VIEW candles AS " + " UNION ALL ".join(queries))
+    return 0
+
+
 def history_view(db, baseline, mirror, exchange, interval):
     """Bind one logical dataset to the current immutable local and mirrored file sets."""
     baseline, mirror = baseline.resolve(), mirror.resolve()
@@ -359,6 +584,12 @@ def history_view(db, baseline, mirror, exchange, interval):
 
 
 def _bind_history(db, baseline, mirror, base, remote, exchange, interval, *, build=False):
+    if base.get("manifest_version") == TRIM_VERSION and any(
+            p.get("reconstruction_ranges") and (p["exchange"],p["interval"]) == (exchange,interval)
+            for p in base["partitions"]):
+        # Existing consolidation cache keys describe physical inputs only.
+        # Never reuse/materialize a cache on the basis of those keys.
+        return 0 if build else _bind_trimmed_history(db, baseline, mirror, base, remote, exchange, interval)
     def months(manifest):
         return {(p["year"], p["month"]): p["files"] for p in (manifest or {}).get("partitions", [])
                 if (p["exchange"], p["interval"]) == (exchange, interval) and p["files"]}
@@ -492,6 +723,8 @@ def main():
                         help="Directory containing Binance futures klines_*.duckdb files")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("consolidate")
+    restore = sub.add_parser("restore-snapshot", help="Restore missing canonical files from retained ZIPs")
+    restore.add_argument("snapshot_id")
     cat = sub.add_parser("catalog")
     output = DEFAULT_CATALOG
     cat.add_argument("--output", type=Path, default=output)
@@ -507,6 +740,9 @@ def main():
         print(f"{len(rows)} datasets cataloged in {args.output}")
     elif args.command == "consolidate":
         print(f"Wrote {consolidate(args.baseline, args.mirror)} combined monthly generations")
+    elif args.command == "restore-snapshot":
+        count = restore_snapshot(args.baseline, args.snapshot_id)
+        print(f"Restored {count:,} canonical files for {args.snapshot_id}. Active snapshot unchanged.")
     elif args.command == "export-receipt":
         doc, _ = receipt(args.baseline.resolve())
         atomic_write(args.output, json_bytes(doc))

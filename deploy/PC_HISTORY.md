@@ -1,5 +1,10 @@
 # PC futures history and the VM collector
 
+For the current PC archive, start with the [Bitget HTF consolidation guide](BITGET_HTF_CONSOLIDATION.md)
+or [restore historical files](#restoring-historical-files). The migration
+and deployment commands below apply to a fresh version 1 stage. Keep the
+consolidated version 2 archive on the PC.
+
 Two local stores contain futures prices. The four-exchange store in `../Strategies/data/futures` holds 43 DuckDB databases and four associated 5-minute WALs. The December 2 conversion staged all 592,079,131 source rows in `data/migration-full-20261202`. The active schema can represent 589,298,952 of them. Legacy Parquet retains 2,780,179 rows with off-grid opens, noncanonical closes or invalid OHLCV. AlphaCube's separate Binance futures store holds 15 additional databases.
 
 ## Inventory
@@ -101,3 +106,46 @@ The frozen manifest itself is not rewritten; its old legacy file references
 are no longer directly verifiable. The original raw DuckDB files and WALs
 must remain available for any future regeneration. `legacy/metadata/`, the
 canonical `futures/` directory and active snapshot manifests must be retained.
+
+## Reading the consolidated PC archive
+
+The local archive in `data/migration-full-20261202` now uses a **read-only version 2
+manifest**. The earlier migration, gap fills, Bybit repairs and cold storage
+transfer have already run. The live collector, deployment preflight and VM
+transfer require version 1.
+
+Each partition's `row_count` counts physical Parquet rows. Add
+`reconstructible_rows` to get `coverage.verified_rows`. The PC reader rebuilds
+only the opens in `reconstruction_ranges` from pinned 5m files, preserving
+symbol, instrument ID, lifecycle, revision and close-time convention. It
+aggregates OHLC and sums 5m volume before merging with the VM mirror. An
+original venue volume can differ from the sum. Use the history reader for
+logical totals. Direct Parquet scans see only physical rows. The
+`consolidate` command skips datasets with reconstruction ranges because the
+monthly cache tracks physical inputs only.
+
+## Restoring historical files
+
+Keep the frozen baseline, immutable manifests, rollback pins and checkpoints,
+the SQLite catalog, the committed index under `metadata/retained_storage/`,
+its `metadata/retained_storage.json` mirror, the external recovery index and
+**every ZIP listed in the index**. Keep the ZIPs beside the archive root.
+The frozen receipt and downloader can read and verify historical canonical
+files directly from those ZIPs. Maintain a separate off-device backup.
+
+For an offline rollback, restore the required historical files **before**
+replacing the catalog. An older checkpoint may predate the retained-storage
+index. From the repository root, stop writers and use the snapshot ID from
+the checkpoint and committed index.
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+& $py pc_futures_history.py restore-snapshot '<snapshot-id>'
+```
+
+This verifies existing canonical files and copies only missing ones from
+verified ZIP members. It leaves the active pointer and catalog unchanged.
+It cannot recover permanently retired legacy preservation. To switch back,
+stop readers too, preserve the current state, restore the matching SQLite
+backup and original pointer together with proper WAL/SHM handling, then run
+`ArchivePublisher.verify_current()` and verify the frozen receipt before use.
