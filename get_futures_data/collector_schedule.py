@@ -15,6 +15,7 @@ from futures_common import (
     floor_to_candle_boundary, settled_candle_end_ms,
 )
 from futures_rate_limit import HYPERLIQUID_CANDLE_LIMIT
+from collector_boundary import HistoricalBoundaries
 from collector_state import history_availability, valid_opening_hints
 from pc_history_coverage import PcHistory, mark_pc_gaps
 
@@ -184,6 +185,7 @@ class SeriesPlanner:
         self.registry = registry
         self.db = registry.db
         self.batch_limit = batch_limit or (lambda exchange, _interval: self.options.batch_candles[exchange])
+        self.boundaries = HistoricalBoundaries(self.db, config, self.batch_limit)
         self.jitter = jitter or (lambda seconds: seconds * random.uniform(0.8, 1.2))
         self._synced = {}
         self.pc_history = PcHistory(config.data_directory)
@@ -267,6 +269,8 @@ class SeriesPlanner:
         old = self.gaps(market_id, interval)
         new = reconcile_ranges(coverage, old, start, end, reachable, active)
         self._save_gaps(market_id, interval, old, new)
+        if market["exchange"] == "bitget" and interval == "5m":
+            self.boundaries.reconcile((market_id, interval))
 
     def sync(self, now):
         """Recompute targets at native boundaries/discovery changes (and startup)."""
@@ -337,6 +341,11 @@ class SeriesPlanner:
 
     def _next_gap(self, exchange, now, busy, kind):
         filters, args = self._base_filter(exchange, busy)
+        if kind == "backfill" and self.config.historical_boundary.applies(exchange, "5m"):
+            filters += """ AND NOT EXISTS (
+                SELECT 1 FROM historical_boundaries h
+                WHERE h.market_id=g.market_id AND h.interval=g.interval
+                AND h.suspended_ms IS NOT NULL AND g.end_ms<=h.boundary_ms)"""
         evidence = history_availability(self.db, exchange, "5m", now)
         floor = evidence["floor_ms"] if evidence else None
         if floor is not None:
@@ -430,6 +439,42 @@ class SeriesPlanner:
             return None
         return self._job(row, start, end, "revision")
 
+    def _next_boundary_probe(self, exchange, now, busy):
+        filters, args = self._base_filter(exchange, busy, alias="h")
+        row = self.db.execute(
+            f"""SELECT h.*,m.exchange,m.native_id,m.symbol
+                FROM historical_boundaries h JOIN markets m ON m.id=h.market_id
+                WHERE {filters} AND h.next_probe_ms<=? AND m.listing_ms IS NULL
+                AND m.status='active' ORDER BY h.next_probe_ms,h.market_id LIMIT 1""",
+            (*args, now)).fetchone()
+        if row:
+            return self._job(row, *self.boundaries.window(row), "boundary_probe")
+
+    def record_boundary_probe(self, job, result, now):
+        with self.registry.transaction():
+            if self.current_market(job) is None:
+                return
+            opens = self.boundaries.complete(job, result, now)
+            if not opens:
+                return
+            # A positive sample may be far behind the empty edge. Prioritize
+            # exact observed runs for normal full-window validation.
+            old = self.gaps(*job.series_key)
+            new = []
+            for gap in old:
+                if (gap.kind != "backfill" or gap.status != "pending" or gap.pc_backed
+                        or gap.end_ms <= job.start_ms or gap.start_ms >= job.end_ms):
+                    new.append(gap)
+                    continue
+                observed = [t for t in opens if gap.start_ms <= t < gap.end_ms]
+                for a, b, present in response_spans(job.interval, gap.start_ms, gap.end_ms, observed):
+                    if present:
+                        new.append(Gap(a, b, failure_kind="partial",
+                                       batch_limit=count_candles(job.interval, a, b)))
+                    else:
+                        new.append(replace(gap, start_ms=a, end_ms=b))
+            self._save_gaps(*job.series_key, old, _merge_adjacent(new))
+
     def next_background(self, exchange, now, busy=()):
         if self.options.repair_enabled:
             job = self._next_gap(exchange, now, busy, "repair")
@@ -440,6 +485,10 @@ class SeriesPlanner:
             if job:
                 return job
         if self.options.backfill_enabled:
+            if self.config.historical_boundary.applies(exchange, "5m") and "5m" in self.config.intervals:
+                job = self._next_boundary_probe(exchange, now, busy)
+                if job:
+                    return job
             return self._next_gap(exchange, now, busy, "backfill")
         return None
 
@@ -479,6 +528,9 @@ class SeriesPlanner:
                last_attempt_ms=?,last_success_ms=?,last_result='success',last_error=NULL,
                successful_jobs=successful_jobs+1 WHERE market_id=? AND interval=?""",
             (coverage[0][0], coverage[-1][1], now, now, *key))
+        if (self.config.historical_boundary.applies(job.exchange, job.interval)
+                and coverage[0][0] != state["first_verified_ms"]):
+            self.boundaries.reconcile(key)
         if job.kind == "live":
             self.db.execute(
                 """UPDATE candle_series SET live_next_attempt_ms=0,live_failures=0,
@@ -612,3 +664,4 @@ class SeriesPlanner:
                 if b < gap.end_ms:
                     new.append(replace(gap, start_ms=b))
             self._save_gaps(*key, old, _merge_adjacent(new))
+            self.boundaries.observe(job, now, failure)

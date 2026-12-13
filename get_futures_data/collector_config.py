@@ -95,6 +95,48 @@ class SchedulingConfig:
 
 
 @dataclass(frozen=True)
+class HistoricalBoundaryConfig:
+    enabled: bool = False
+    exchanges: tuple[str, ...] = ("bitget",)
+    intervals: tuple[str, ...] = ("5m",)
+    minimum_empty_attempts: int = 3
+    minimum_observation_hours: int = 24
+    probe_lookback_days: tuple[int, ...] = (1, 7, 30)
+    probe_candles: int = 200
+    revalidation_days: int = 30
+
+    def applies(self, exchange, interval):
+        return self.enabled and exchange in self.exchanges and interval in self.intervals
+
+
+def _historical_boundary(raw):
+    defaults = HistoricalBoundaryConfig()
+    values = _section(raw, "historical_boundary", vars(defaults))
+    exchanges = _strings(values.get("exchanges", ["bitget"]), "exchanges")
+    intervals = _strings(values.get("intervals", ["5m"]), "intervals")
+    if exchanges != ("bitget",) or intervals != ("5m",):
+        raise ValueError("historical_boundary supports only Bitget 5m")
+    days = values.get("probe_lookback_days", list(defaults.probe_lookback_days))
+    if (not isinstance(days, list) or len(days) < 2
+            or any(type(d) is not int or not 1 <= d <= 3650 for d in days)
+            or days != sorted(set(days))):
+        raise ValueError("probe_lookback_days must contain increasing positive day offsets")
+
+    def number(name, maximum, minimum=1):
+        return _integer(values.get(name, getattr(defaults, name)), name, minimum, maximum)
+
+    return HistoricalBoundaryConfig(
+        enabled=_bool(values.get("enabled", False), "historical_boundary.enabled"),
+        exchanges=exchanges, intervals=intervals,
+        minimum_empty_attempts=number("minimum_empty_attempts", 100, 2),
+        minimum_observation_hours=number("minimum_observation_hours", 8760),
+        probe_lookback_days=tuple(days),
+        probe_candles=number("probe_candles", MAX_BATCH_CANDLES["bitget"]),
+        revalidation_days=number("revalidation_days", 365),
+    )
+
+
+@dataclass(frozen=True)
 class CollectorConfig:
     exchanges: tuple[str, ...]
     intervals: tuple[str, ...]
@@ -120,6 +162,7 @@ class CollectorConfig:
     retirement_min_age_days: int
     retirement_retain_recent: int
     scheduling: SchedulingConfig
+    historical_boundary: HistoricalBoundaryConfig = HistoricalBoundaryConfig()
 
     @property
     def state_path(self) -> Path:
@@ -130,7 +173,7 @@ def load_config(path: Path, *, data_directory: Path | None = None) -> CollectorC
     path = Path(path)
     with path.open("rb") as source:
         raw = tomllib.load(source)
-    if set(raw) - {"collector", "market_discovery", "storage", "scheduling"}:
+    if set(raw) - {"collector", "market_discovery", "storage", "scheduling", "historical_boundary"}:
         raise ValueError("unknown configuration section")
     collector = _section(raw, "collector", (
         "exchanges", "intervals", "settlement_delay_seconds",
@@ -230,5 +273,5 @@ def load_config(path: Path, *, data_directory: Path | None = None) -> CollectorC
         _integer(storage.get("maintenance_poll_seconds", 30), "maintenance_poll_seconds", 1, 3600),
         _integer(storage.get("retirement_min_age_days", 7), "retirement_min_age_days", 1, 3650),
         _integer(storage.get("retirement_retain_recent", 2), "retirement_retain_recent", 1, 1000),
-        scheduling,
+        scheduling, _historical_boundary(raw),
     )

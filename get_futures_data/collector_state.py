@@ -132,6 +132,23 @@ CREATE TABLE IF NOT EXISTS candle_series (
 );
 CREATE INDEX IF NOT EXISTS candle_series_live_due ON candle_series(interval, live_due_ms, live_next_attempt_ms);
 CREATE INDEX IF NOT EXISTS candle_series_revision_due ON candle_series(revision_due_ms);
+-- Additive scheduling evidence only. Old readers can still use the full gap queue.
+CREATE TABLE IF NOT EXISTS historical_boundaries (
+    market_id INTEGER NOT NULL,
+    interval TEXT NOT NULL,
+    boundary_ms INTEGER NOT NULL,
+    policy TEXT NOT NULL,
+    first_empty_ms INTEGER NOT NULL,
+    last_empty_ms INTEGER NOT NULL,
+    empty_count INTEGER NOT NULL,
+    probe_index INTEGER NOT NULL DEFAULT 0,
+    next_probe_ms INTEGER,
+    suspended_ms INTEGER,
+    last_error TEXT,
+    PRIMARY KEY(market_id,interval),
+    FOREIGN KEY(market_id,interval) REFERENCES candle_series(market_id,interval) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS historical_boundaries_due ON historical_boundaries(next_probe_ms);
 CREATE TABLE IF NOT EXISTS candle_gaps (
     market_id INTEGER NOT NULL,
     interval TEXT NOT NULL,

@@ -132,6 +132,9 @@ class ContinuousCollector:
                 del self.empty_log[category]
 
     def complete(self, job, result, now):
+        if job.kind == "boundary_probe":
+            self.planner.record_boundary_probe(job, result, now)
+            return False  # Evidence only. No probe rows enter the hot store.
         if self.planner.current_market(job) is None:
             LOG.info("candle_job_discarded exchange=%s market_id=%s reason=lifecycle_changed",
                      job.exchange, job.market_id)
@@ -142,6 +145,9 @@ class ContinuousCollector:
         if not result.succeeded:
             kind = "retryable" if result.status == FetchStatus.RETRYABLE_FAILURE else "terminal"
             self._failure(job, kind, result.message, now)
+            return False
+        if (result.status == FetchStatus.SUCCESS_EMPTY) != (not result.rows):
+            self._failure(job, "invalid", "inconsistent adapter status and rows", now)
             return False
         if not result.rows:
             self._failure(job, "empty", "valid empty response for an expected closed window", now)
@@ -199,7 +205,7 @@ class ContinuousCollector:
                 continue
             except Exception as exc:
                 if not stopping:
-                    self._failure(job, "retryable", str(exc), now)
+                    self.complete(job, FetchResult.retryable_failure(str(exc)), now)
                 continue
             # A completed, valid request may still be committed while draining.
             self.complete(job, result, now)
@@ -306,6 +312,7 @@ class ContinuousCollector:
                 "repair": sum(j.kind == "repair" for j in jobs),
                 "backfill": sum(j.kind == "backfill" for j in jobs),
                 "revision": sum(j.kind == "revision" for j in jobs),
+                "boundary_probe": sum(j.kind == "boundary_probe" for j in jobs),
                 "discovery": int(ex in self.discovery.pending),
                 "availability_probe": int(ex == "mexc" and self.history_pending is not None),
             }

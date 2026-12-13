@@ -36,6 +36,29 @@ def _rate_status(config, exchange, now):
     return result
 
 
+def _boundary_status(db, config, exchange, interval, now):
+    """Older v4 databases may still lack the additive evidence table."""
+    options = config.historical_boundary
+    rows = []
+    if options.applies(exchange, interval) and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='historical_boundaries'"
+    ).fetchone():
+        rows = db.execute(
+            """SELECT h.* FROM historical_boundaries h JOIN markets m ON m.id=h.market_id
+               WHERE m.exchange=? AND h.interval=? AND m.ended_ms IS NULL
+               AND m.listing_ms IS NULL AND m.status='active'""", (exchange, interval)).fetchall()
+    suspended = {r["market_id"]: r["boundary_ms"] for r in rows if r["suspended_ms"] is not None}
+    observing = sum(r["next_probe_ms"] is None for r in rows)
+    due = [r["next_probe_ms"] for r in rows if r["next_probe_ms"] is not None]
+    return suspended, {
+        "enabled": options.applies(exchange, interval),
+        "observing_markets": observing, "probing_markets": len(rows) - observing - len(suspended),
+        "suspended_markets": len(suspended), "suspended_ranges": 0, "suspended_candles": 0,
+        "probes_due": sum(t <= now for t in due), "next_probe_ms": min(due, default=None),
+        "probe_errors": sum(r["last_error"] is not None for r in rows),
+    }
+
+
 def collector_status(config, registry, *, now=None):
     now = utc_now_ms() if now is None else now
     db = registry.db
@@ -76,17 +99,28 @@ def collector_status(config, registry, *, now=None):
                 ("repair", "backfill", "unreachable", "inactive")
             }
             deferred = 0
+            suspended, boundary = _boundary_status(db, config, exchange, interval, now)
+            actionable = {"ranges": 0, "candles": 0}
             pc_backed = {"ranges": 0, "candles": 0}
             availability_deferred = {"ranges": 0, "candles": 0}
             for gap in db.execute(
                 """SELECT g.* FROM candle_gaps g JOIN markets m ON m.id=g.market_id
                    WHERE m.exchange=? AND g.interval=?""", (exchange, interval)):
                 key = gap["kind"] if gap["status"] == "pending" else gap["status"]
+                on_pc = "pc_backed" in gap.keys() and gap["pc_backed"]
+                candles = count_candles(interval, gap["start_ms"], gap["end_ms"])
+                if key == "backfill" and not on_pc:
+                    if gap["end_ms"] <= suspended.get(gap["market_id"], -1):
+                        boundary["suspended_ranges"] += 1
+                        boundary["suspended_candles"] += candles
+                        continue
+                    actionable["ranges"] += 1
+                    actionable["candles"] += candles
                 gaps[key]["ranges"] += 1
-                gaps[key]["candles"] += count_candles(interval, gap["start_ms"], gap["end_ms"])
-                if "pc_backed" in gap.keys() and gap["pc_backed"]:
+                gaps[key]["candles"] += candles
+                if on_pc:
                     pc_backed["ranges"] += 1
-                    pc_backed["candles"] += count_candles(interval, gap["start_ms"], gap["end_ms"])
+                    pc_backed["candles"] += candles
                 deferred += int(gap["status"] == "pending" and gap["next_attempt_ms"] > now)
                 if floor is not None and gap["status"] == "pending" and gap["start_ms"] < floor:
                     availability_deferred["ranges"] += 1
@@ -118,4 +152,7 @@ def collector_status(config, registry, *, now=None):
                 "pc_archive_coverage_in_vm_gaps": pc_backed,
                 "gaps": gaps,
             }
+            if exchange == "bitget" and interval == "5m":
+                report["intervals"][interval].update(
+                    historical_boundary=boundary, actionable_backfill=actionable)
     return base

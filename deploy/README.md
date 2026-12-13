@@ -271,6 +271,40 @@ read-only `collector-status` reports `history_availability` and
 `availability_deferred` for each interval. The additive history-availability
 table is created automatically on writer startup.
 
+### Bitget 5m historical backfills
+
+The Python collector enables `[historical_boundary]` in the shipped
+`get_futures_data/collector.toml`. A custom configuration without this
+section keeps the previous behavior. The writer adds an evidence table
+automatically on startup. Existing retry counts cannot establish how long
+Bitget has returned empty responses, so observation starts with new requests.
+
+For an active market with verified candles and no listing date, the collector
+tracks consecutive successful empty requests at the newest end of the leading
+backfill gap. The default threshold is three such responses spanning at least
+24 hours. It then checks 200-candle windows ending 1, 7 and 30 days before
+that boundary, in order, using the normal background workers and rate budget.
+All three windows must fit the eligible range. The existing queue still skips
+registered PC ranges. The probes require no PC connection or archive lookup.
+
+Three empty probes suspend earlier backfills for that market for 30 days.
+The same probes then run again. A valid candle in any probe reopens the
+range and schedules a fresh request for the observed data through normal
+validation. A failed or malformed probe retries the same window after
+`retry_max_seconds` without confirming or renewing the suspension.
+These samples cannot prove a listing date. All gap records, listing dates
+and verified coverage remain intact. Live requests, repairs, revisions
+and other intervals continue normally.
+
+In `collector-status`, look under `exchanges.bitget.intervals.5m`.
+`historical_boundary` shows observations, probes, suspensions and the next
+probe time in epoch milliseconds. `actionable_backfill` excludes suspended
+and PC-backed ranges. The archive still reports actual missing coverage.
+To return to ordinary scheduling, set `enabled = false` in this section
+and restart the collector. Original retry deadlines still apply.
+
+### Historical repairs and rate limits
+
 For historical responses containing invalid OHLC relationships, strictly
 validated timestamps and unambiguous rows can identify contiguous valid
 subwindows for independent re-fetch; corrupt and missing subranges remain

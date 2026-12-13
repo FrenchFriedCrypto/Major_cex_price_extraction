@@ -75,3 +75,14 @@ bybit = 1000
 mexc = 2000
 bitget = 200
 hyperliquid = 5000
+
+# Temporary per-market backfill suspension. Never changes listing dates or coverage.
+[historical_boundary]
+enabled = true
+exchanges = ["bitget"]
+intervals = ["5m"]
+minimum_empty_attempts = 3
+minimum_observation_hours = 24
+probe_lookback_days = [1, 7, 30]
+probe_candles = 200
+revalidation_days = 30
