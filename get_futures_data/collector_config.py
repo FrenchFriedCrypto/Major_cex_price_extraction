@@ -92,6 +92,7 @@ class SchedulingConfig:
     audit_cadence_seconds: int
     audit_partitions_per_job: int
     audit_series_per_job: int
+    stale_backfill_retry_seconds: int = 0
 
 
 @dataclass(frozen=True)
@@ -114,8 +115,8 @@ def _historical_boundary(raw):
     values = _section(raw, "historical_boundary", vars(defaults))
     exchanges = _strings(values.get("exchanges", ["bitget"]), "exchanges")
     intervals = _strings(values.get("intervals", ["5m"]), "intervals")
-    if exchanges != ("bitget",) or intervals != ("5m",):
-        raise ValueError("historical_boundary supports only Bitget 5m")
+    if exchanges != ("bitget",) or not set(intervals) <= {"5m", "4h"}:
+        raise ValueError("historical_boundary supports only Bitget 5m and 4h")
     days = values.get("probe_lookback_days", list(defaults.probe_lookback_days))
     if (not isinstance(days, list) or len(days) < 2
             or any(type(d) is not int or not 1 <= d <= 3650 for d in days)
@@ -193,7 +194,8 @@ def load_config(path: Path, *, data_directory: Path | None = None) -> CollectorC
         "poll_milliseconds", "live_window_candles", "four_hour_stagger_seconds",
         "four_hour_overdue_seconds", "five_minute_priority_burst",
         "background_worker_limit", "retry_base_seconds", "retry_max_seconds",
-        "empty_retry_seconds", "historical_empty_retry_max_seconds", "terminal_retry_seconds", "revision_candles",
+        "empty_retry_seconds", "historical_empty_retry_max_seconds", "stale_backfill_retry_seconds",
+        "terminal_retry_seconds", "revision_candles",
         "revision_cadence_seconds", "repair_enabled", "backfill_enabled",
         "revision_enabled", "month_end_grace_seconds", "audit_enabled",
         "audit_cadence_seconds", "audit_partitions_per_job", "audit_series_per_job",
@@ -250,6 +252,7 @@ def load_config(path: Path, *, data_directory: Path | None = None) -> CollectorC
         _integer(schedule.get("audit_cadence_seconds", 604800), "audit_cadence_seconds", 60, 2592000),
         _integer(schedule.get("audit_partitions_per_job", 8), "audit_partitions_per_job", 1, 1000),
         _integer(schedule.get("audit_series_per_job", 128), "audit_series_per_job", 1, 10000),
+        _integer(schedule.get("stale_backfill_retry_seconds", 0), "stale_backfill_retry_seconds", 0, 604800),
     )
     return CollectorConfig(
         exchanges, intervals, root.resolve(),

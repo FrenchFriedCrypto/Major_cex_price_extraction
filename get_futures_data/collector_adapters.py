@@ -3,7 +3,7 @@
 import importlib
 
 from collector_schedule import CandleJob, count_candles
-from futures_common import (FetchResult, KlineValidationError, expected_open_times,
+from futures_common import (FetchResult, FetchStatus, KlineValidationError, expected_open_times,
                             floor_to_candle_boundary, validate_raw_kline_rows)
 
 
@@ -59,7 +59,7 @@ class ExchangeAdapter:
         for symbol in ("BTC_USDT", "ETH_USDT"):
             job = CandleJob("mexc", 0, symbol, symbol, "5m", start, end, "availability_probe")
             result = self.fetch(job)
-            if not result.succeeded or not result.rows:
+            if not isinstance(result, FetchResult) or result.status != FetchStatus.SUCCESS_ROWS or not result.rows:
                 return None, f"{symbol}: history calibration returned no usable data"
             try:
                 validate_raw_kline_rows(result.rows, symbol=symbol, interval="5m", start_ms=start,
@@ -79,6 +79,6 @@ class ExchangeAdapter:
             job = CandleJob("mexc", 0, symbol, symbol, "5m", older,
                             older + min(capacity, 288) * STEP_5M, "availability_probe")
             result = self.fetch(job)
-            if not result.succeeded or result.rows:
+            if not isinstance(result, FetchResult) or result.status != FetchStatus.SUCCESS_EMPTY or result.rows:
                 return None, f"{symbol}: older control did not confirm an empty response"
         return floors[0], None

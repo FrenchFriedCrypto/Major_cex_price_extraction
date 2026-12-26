@@ -21,6 +21,8 @@ from pc_history_coverage import PcHistory, mark_pc_gaps
 
 
 HISTORICAL_EMPTY_AGE_MS = 24 * 60 * 60 * 1000
+STALE_BACKFILL_AGE_MS = 7 * HISTORICAL_EMPTY_AGE_MS
+STALE_BACKFILL_ATTEMPTS = 12
 
 
 def retreat(interval, boundary, count):
@@ -186,6 +188,9 @@ class SeriesPlanner:
         self.db = registry.db
         self.batch_limit = batch_limit or (lambda exchange, _interval: self.options.batch_candles[exchange])
         self.boundaries = HistoricalBoundaries(self.db, config, self.batch_limit)
+        self._probe_exchanges = {ex for ex in config.exchanges
+                                 if any(config.historical_boundary.applies(ex, i) for i in config.intervals)}
+        self._background_turn = dict.fromkeys(config.exchanges, 0)
         self.jitter = jitter or (lambda seconds: seconds * random.uniform(0.8, 1.2))
         self._synced = {}
         self.pc_history = PcHistory(config.data_directory)
@@ -211,15 +216,19 @@ class SeriesPlanner:
             new = _merge_adjacent(mark_pc_gaps(new, spans))
         if old == new:
             return
-        # Range rows, not a row for every missing candle. Replace atomically
-        # within the caller's transaction, preserving durable failure metadata.
-        self.db.execute("DELETE FROM candle_gaps WHERE market_id=? AND interval=?", (market_id, interval))
+        # A sparse series can have hundreds of independent retry ranges.
+        # Replace only changed rows inside the caller's transaction.
+        previous = set(old)
+        self.db.executemany(
+            "DELETE FROM candle_gaps WHERE market_id=? AND interval=? AND start_ms=?",
+            ((market_id, interval, g.start_ms) for g in previous.difference(new)))
         self.db.executemany(
             """INSERT INTO candle_gaps
                (market_id,interval,start_ms,end_ms,kind,status,attempts,next_attempt_ms,batch_limit,failure_kind,last_error,pc_backed)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
             ((market_id, interval, g.start_ms, g.end_ms, g.kind, g.status, g.attempts,
-              g.next_attempt_ms, g.batch_limit, g.failure_kind, g.last_error, g.pc_backed) for g in new))
+              g.next_attempt_ms, g.batch_limit, g.failure_kind, g.last_error, g.pc_backed)
+             for g in new if g not in previous))
 
     def _expected_start(self, market, interval):
         if market["listing_ms"] is not None:
@@ -269,7 +278,7 @@ class SeriesPlanner:
         old = self.gaps(market_id, interval)
         new = reconcile_ranges(coverage, old, start, end, reachable, active)
         self._save_gaps(market_id, interval, old, new)
-        if market["exchange"] == "bitget" and interval == "5m":
+        if market["exchange"] == "bitget" and interval in ("5m", "4h"):
             self.boundaries.reconcile((market_id, interval))
 
     def sync(self, now):
@@ -327,6 +336,7 @@ class SeriesPlanner:
                 AND s.live_target_ms>COALESCE(s.last_verified_end_ms,-1)
                 AND s.live_due_ms<=? AND s.live_next_attempt_ms<=?
                 ORDER BY CASE s.interval WHEN '5m' THEN 0 WHEN '4h' THEN 1 ELSE 2 END,
+                         CASE WHEN s.last_live_attempt_end_ms=s.live_target_ms THEN 1 ELSE 0 END,
                          COALESCE(s.last_verified_end_ms,-1),s.live_due_ms,COALESCE(s.last_attempt_ms,0),s.market_id
                 LIMIT 1""", (*args, now, now)).fetchone()
         if row is None:
@@ -341,7 +351,7 @@ class SeriesPlanner:
 
     def _next_gap(self, exchange, now, busy, kind):
         filters, args = self._base_filter(exchange, busy)
-        if kind == "backfill" and self.config.historical_boundary.applies(exchange, "5m"):
+        if kind == "backfill" and exchange in self._probe_exchanges:
             filters += """ AND NOT EXISTS (
                 SELECT 1 FROM historical_boundaries h
                 WHERE h.market_id=g.market_id AND h.interval=g.interval
@@ -476,20 +486,29 @@ class SeriesPlanner:
             self._save_gaps(*job.series_key, old, _merge_adjacent(new))
 
     def next_background(self, exchange, now, busy=()):
-        if self.options.repair_enabled:
-            job = self._next_gap(exchange, now, busy, "repair")
+        # A permanently busy repair queue must leave room for other due work.
+        # Count selections, not polls, and fall through when a queue is empty.
+        turn = self._background_turn[exchange] + 1
+        if turn == 16:
+            order = ("backfill", "revision", "repair")
+        elif turn % 4 == 0:
+            order = ("revision", "repair", "backfill")
+        else:
+            order = ("repair", "revision", "backfill")
+        for kind in order:
+            job = None
+            if kind == "repair" and self.options.repair_enabled:
+                job = self._next_gap(exchange, now, busy, kind)
+            elif kind == "revision" and self.options.revision_enabled:
+                job = self._next_revision(exchange, now, busy)
+            elif kind == "backfill" and self.options.backfill_enabled:
+                if exchange in self._probe_exchanges:
+                    job = self._next_boundary_probe(exchange, now, busy)
+                if job is None:
+                    job = self._next_gap(exchange, now, busy, kind)
             if job:
+                self._background_turn[exchange] = turn % 16
                 return job
-        if self.options.revision_enabled:
-            job = self._next_revision(exchange, now, busy)
-            if job:
-                return job
-        if self.options.backfill_enabled:
-            if self.config.historical_boundary.applies(exchange, "5m") and "5m" in self.config.intervals:
-                job = self._next_boundary_probe(exchange, now, busy)
-                if job:
-                    return job
-            return self._next_gap(exchange, now, busy, "backfill")
         return None
 
     def current_market(self, job):
@@ -577,14 +596,15 @@ class SeriesPlanner:
                    WHERE market_id=? AND interval=?""", (now, failure, message, *key))
             if job.kind == "live":
                 attempts = state["live_failures"] + 1
-                delay = self._retry_delay(attempts, failure, live=True, interval=job.interval)
-                # Retain prompt initial retries, but avoid hammering a sparse
-                # Hyperliquid 5m series after repeated empty responses.
                 if (job.exchange == "hyperliquid" and job.interval == "5m" and failure == "empty"
-                        and state["last_result"] == "empty" and attempts >= 3):
-                    delay = max(delay, min(60000, INTERVAL_MS[job.interval],
-                                           self.options.retry_max_seconds * 1000))
-                retry = now + delay
+                        and state["last_result"] in ("empty", "partial") and attempts >= 2
+                        and job.end_ms - job.start_ms == INTERVAL_MS["5m"]):
+                    # A sparse series still gets a live request at every close.
+                    # After the first quick retry, leave missed slots to repair.
+                    next_close = job.end_ms + INTERVAL_MS["5m"] + self.config.settlement_delay_seconds * 1000
+                    retry = max(now, min(next_close, now + self.options.retry_max_seconds * 1000))
+                else:
+                    retry = now + self._retry_delay(attempts, failure, live=True, interval=job.interval)
                 self.db.execute(
                     """UPDATE candle_series SET live_failures=?,live_next_attempt_ms=?,
                        last_live_attempt_ms=?,last_live_attempt_end_ms=? WHERE market_id=? AND interval=?""",
@@ -656,10 +676,25 @@ class SeriesPlanner:
                     gap_failure = "launch_empty"
                 if failure == "empty" and gap.failure_kind == "invalid_ohlc":
                     gap_failure = "invalid_ohlc"
+                delay = self._retry_delay(attempts, gap_failure,
+                                          historical_empty=historical and b <= now - HISTORICAL_EMPTY_AGE_MS)
+                if (job.exchange == "hyperliquid" and job.interval == "5m" and job.kind == "repair"
+                        and failure == gap.failure_kind == "empty" and b - a == INTERVAL_MS["5m"]
+                        and a >= documented_history_floor(job.exchange, job.interval, now + 2 * HISTORICAL_EMPTY_AGE_MS)):
+                    # Rechecking thousands of individual empty slots hourly
+                    # crowds out new gaps. Keep normal retries near expiry.
+                    delay = max(delay, min(HISTORICAL_EMPTY_AGE_MS,
+                                           self.options.historical_empty_retry_max_seconds * 1000))
+                # Only slow confirmed empty leading ranges. Never infer a
+                # listing date or defer an internal repair or partial response.
+                if (job.exchange in ("bybit", "mexc") and job.kind == gap.kind == "backfill"
+                        and failure == "empty" and gap.failure_kind in ("empty", "launch_empty")
+                        and attempts >= STALE_BACKFILL_ATTEMPTS and b <= now - STALE_BACKFILL_AGE_MS
+                        and market["listing_ms"] is not None and state["first_verified_ms"] is not None
+                        and b <= state["first_verified_ms"]):
+                    delay = max(delay, self.options.stale_backfill_retry_seconds * 1000)
                 new.append(replace(gap, start_ms=a, end_ms=b, attempts=attempts,
-                                   next_attempt_ms=now + self._retry_delay(
-                                       attempts, gap_failure,
-                                       historical_empty=historical and b <= now - HISTORICAL_EMPTY_AGE_MS),
+                                   next_attempt_ms=now + delay,
                                    batch_limit=limit, failure_kind=gap_failure, last_error=message))
                 if b < gap.end_ms:
                     new.append(replace(gap, start_ms=b))

@@ -223,9 +223,17 @@ with evenly spaced request starts shared by workers/processes and a shared
 (longer `Retry-After` values are honored). If throttling persists, check for
 other consumers on the same public IP and lower the Bitget budget further.
 For historical candle gaps, a successful but empty response older than 24
-hours is retried with a separate exponential ceiling of one day
-(`historical_empty_retry_max_seconds`). Recent, live and network-error retries
-retain their normal limits. A valid partial historical response splits the
+hours normally uses an exponential retry ceiling of one day
+(`historical_empty_retry_max_seconds`). On Bybit and MEXC, a leading gap
+can move to weekly retries when its end is at least seven days old, the
+listing date is known and verified candles follow the gap. This requires
+at least 12 total attempts, an empty result and a prior empty indication.
+Network failures, internal repairs and partial responses do not trigger
+this extension. Set `stale_backfill_retry_seconds = 0` to disable it for
+future retries. Custom configurations default to zero. Previously stored
+deadlines survive a restart.
+
+A valid partial historical response splits the
 pending range at the actual returned/missing boundaries: observed contiguous
 subwindows are re-requested promptly, and missing subwindows back off as
 empty responses. No partial data is committed, no gap is declared verified or
@@ -242,10 +250,26 @@ Adjacent due empty repair ranges can share a bounded API request without
 combining their durable retry histories or crossing verified/deferred ranges.
 The first empty warning per exchange/interval/job kind is logged immediately;
 additional empty jobs are counted in a minute summary. All job outcomes
-continue to be recorded in SQLite. Hyperliquid 5m live empty responses
-following repeated failures use a minimum 60-second retry delay (subject to
-the existing retry ceiling); the first attempts and other errors retain
-their existing policies.
+continue to be recorded in SQLite.
+
+Within each interval, new live requests have priority over retries for the
+same close. On Hyperliquid 5m, the first missing close gets a quick retry.
+If a single-candle request returns empty after a partial or empty result,
+the next live check waits until the next settled close, within the retry
+ceiling. The missing slot remains pending. A repair that again finds a
+single slot empty waits a day by default, provided the slot has at least
+two days left in the rolling history window. Ordinary retry rules apply
+near expiry.
+
+Live work retains priority. When all three background queues have work,
+each exchange gives 12 of 16 selections to repairs, three to revisions
+and one to backfills or boundary probes. Empty queues yield immediately.
+In `collector-status`, `actionable_backfill` and `actionable_repair` count
+pending ranges and candles after excluding PC coverage, suspended history
+and candles below an active availability floor. `actionable_retry_wait`
+is the subset of both queues waiting for a retry deadline. These counts
+include outstanding live gaps. `revision_checks_overdue` counts eligible
+series with verified candles whose revision deadline has passed.
 
 MEXC lifecycle identity still uses contract creation time. A reported
 opening time within 24 hours of creation and not in the future is recorded
@@ -271,19 +295,24 @@ read-only `collector-status` reports `history_availability` and
 `availability_deferred` for each interval. The additive history-availability
 table is created automatically on writer startup.
 
-### Bitget 5m historical backfills
+### Bitget 5m and 4h historical backfills
 
 The Python collector enables `[historical_boundary]` in the shipped
 `get_futures_data/collector.toml`. A custom configuration without this
 section keeps the previous behavior. The writer adds an evidence table
 automatically on startup. Existing retry counts cannot establish how long
-Bitget has returned empty responses, so observation starts with new requests.
+Bitget has returned empty responses, so each newly enabled interval starts
+with fresh observations. Adding 4h preserves existing 5m evidence.
 
 For an active market with verified candles and no listing date, the collector
 tracks consecutive successful empty requests at the newest end of the leading
 backfill gap. The default threshold is three such responses spanning at least
-24 hours. It then checks 200-candle windows ending 1, 7 and 30 days before
-that boundary, in order, using the normal background workers and rate budget.
+24 hours. On 5m it then checks 200-candle windows ending 1, 7 and 30 days
+before that boundary. On 4h the original request can already span 200 candles
+(33 days and 8 hours). The probes each cover one day, ending 1, 7 and 30 days
+before the start of that full batch. This requires a leading gap of at least
+386 four-hour candles with the shipped configuration. Shorter gaps stay on
+the normal retry schedule. Both intervals use existing workers and budgets.
 All three windows must fit the eligible range. The existing queue still skips
 registered PC ranges. The probes require no PC connection or archive lookup.
 
@@ -296,7 +325,7 @@ These samples cannot prove a listing date. All gap records, listing dates
 and verified coverage remain intact. Live requests, repairs, revisions
 and other intervals continue normally.
 
-In `collector-status`, look under `exchanges.bitget.intervals.5m`.
+In `collector-status`, look under `exchanges.bitget.intervals` for 5m and 4h.
 `historical_boundary` shows observations, probes, suspensions and the next
 probe time in epoch milliseconds. `actionable_backfill` excludes suspended
 and PC-backed ranges. The archive still reports actual missing coverage.
@@ -312,8 +341,8 @@ pending and back off conservatively. Conflicting duplicates, off-grid rows
 or unrelated malformed fields cannot provide isolation hints. Neither the
 rejected batch nor repaired synthetic prices are ever committed. For Bybit
 5m leading gaps within two hours of a known launch and adjacent to verified
-history, repeated confirmed historical empties use the existing one-day
-historical-empty retry ceiling rather than repeated short retries.
+history, repeated confirmed historical empties use the one-day retry
+ceiling until the weekly retry criteria above apply.
 The gaps remain pending and a later full successful response can fill them.
 
 Bybit still uses its configured four requests/s service budget. Body

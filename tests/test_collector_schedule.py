@@ -436,6 +436,8 @@ class SchedulingTests(unittest.TestCase):
         before = svc.planner.gaps(mid, "5m")
         floor = BASE + 5 * STEP
         self.registry.record_history_probe(self.now, floor)
+        report = collector_status(self.config, self.registry, now=self.now)["exchanges"]["mexc"]["intervals"]["5m"]
+        self.assertEqual(report["actionable_repair"], {"ranges": 1, "candles": 5})
         retry = svc.planner.next_background("mexc", self.now)
         self.assertEqual((retry.start_ms, retry.end_ms), (floor, floor + 3 * STEP))
         self.assertEqual(svc.planner.gaps(mid, "5m"), before)
@@ -446,6 +448,7 @@ class SchedulingTests(unittest.TestCase):
         self.assertIsNone(svc.planner.next_background("mexc", self.now))
         report = collector_status(self.config, self.registry, now=self.now)["exchanges"]["mexc"]["intervals"]["5m"]
         self.assertEqual(report["availability_deferred"], {"ranges": 1, "candles": 4})
+        self.assertEqual(report["actionable_repair"], {"ranges": 0, "candles": 0})
         gaps = svc.planner.gaps(mid, "5m")
         self.assertEqual((gaps[0].start_ms, gaps[0].end_ms, gaps[0].status, gaps[0].attempts),
                          (BASE + STEP, floor, "pending", 0))
@@ -528,6 +531,37 @@ class SchedulingTests(unittest.TestCase):
         self.assertFalse(svc.complete(job, FetchResult.retryable_failure("connection failed"), self.now))
         self.assertEqual(svc.planner.gaps(mid, "5m")[0].next_attempt_ms,
                          self.now + self.config.scheduling.retry_max_seconds * 1000)
+
+    def test_old_known_leading_empties_slow_down_but_remain_recoverable(self):
+        self.config = replace(self.config, exchanges=("bybit", "mexc"), intervals=("5m", "4h"))
+        start = BASE - 14 * 86400000
+        for exchange, interval, step in (("bybit", "5m", STEP), ("mexc", "4h", FOUR_HOURS)):
+            with self.subTest(exchange=exchange):
+                mid = self.markets([Market("A", "AAA", listing_ms=start)], exchange=exchange)["AAA"]
+                self.seed(mid, "AAA", start + step, start + 2 * step, interval)
+                svc = self.service()
+                svc.planner.sync(self.now)
+                job = CandleJob(exchange, mid, "A", "AAA", interval, start, start + step, "backfill")
+                now = self.now
+                for attempt in range(1, 13):
+                    svc.complete(job, FetchResult.success([]), now)
+                    gap = svc.planner.gaps(mid, interval)[0]
+                    self.assertEqual((gap.status, gap.attempts), ("pending", attempt))
+                    if attempt < 12:
+                        self.assertLessEqual(gap.next_attempt_ms - now, 86400000)
+                        now = gap.next_attempt_ms
+                self.assertEqual(gap.next_attempt_ms - now, 7 * 86400000)
+                status = collector_status(self.config, self.registry, now=now)["exchanges"][exchange]["intervals"][interval]
+                self.assertEqual(status["actionable_retry_wait"]["candles"], 1)
+                self.assertEqual(status["actionable_backfill"]["candles"], 1)
+                svc = self.service()
+                svc.planner.sync(now)
+                self.assertEqual(svc.planner.gaps(mid, interval)[0], gap)
+                svc.complete(job, FetchResult.retryable_failure("timeout"), gap.next_attempt_ms)
+                retry = svc.planner.gaps(mid, interval)[0].next_attempt_ms
+                self.assertEqual(retry - gap.next_attempt_ms, self.config.scheduling.retry_max_seconds * 1000)
+                self.assertTrue(svc.complete(job, success(job), retry))
+                self.assertEqual(svc.planner._coverage(mid, interval)[0], (start, start + 2 * step))
 
     def test_old_partial_window_retries_observed_run_without_reopening_deferred_holes(self):
         start = BASE - 3 * 86400000
@@ -658,6 +692,12 @@ class SchedulingTests(unittest.TestCase):
             svc.planner.record_failure(job, self.now + index * 1000, "empty", "missing")
         gaps = svc.planner.gaps(mid, "5m")
         self.assertEqual(len(gaps), 168)
+        changed = [replace(gaps[0], last_error="updated"), *gaps[1:]]
+        changes = self.registry.db.total_changes
+        with self.registry.transaction():
+            svc.planner._save_gaps(mid, "5m", gaps, changed)
+        self.assertEqual(self.registry.db.total_changes - changes, 2)
+        self.assertEqual(svc.planner.gaps(mid, "5m"), changed)
         due = max(g.next_attempt_ms for g in gaps)
         retry = svc.planner.next_background("mexc", due)
         self.assertEqual((retry.start_ms, retry.end_ms), (BASE + STEP, BASE + 169 * STEP))
@@ -738,18 +778,71 @@ class SchedulingTests(unittest.TestCase):
     def test_hyperliquid_persistent_empty_live_retry_slows_without_hiding_gap(self):
         self.config = replace(self.config, exchanges=("hyperliquid",))
         mid = self.markets([Market("A", "AAA", listing_ms=BASE)], exchange="hyperliquid")["AAA"]
+        self.seed(mid, "AAA", BASE, BASE + STEP)
         svc = self.service()
         svc.planner.sync(self.now)
-        for delay in (5000, 10000, 60000):
-            job = svc.planner.next_live("hyperliquid", self.now)
-            self.assertFalse(svc.complete(job, FetchResult.success([]), self.now))
-            self.assertEqual(self.state(mid)["live_next_attempt_ms"], self.now + delay)
-            self.now += delay
-        self.assertEqual(HotStore(self.registry).coverage(mid, "5m"), [])
         job = svc.planner.next_live("hyperliquid", self.now)
+        self.assertFalse(svc.complete(job, FetchResult.success([candle(BASE)]), self.now))
+        self.assertEqual(self.state(mid)["live_next_attempt_ms"], self.now + 5000)
+        retry = svc.planner.next_live("hyperliquid", self.now + 5000)
+        self.assertEqual(retry.start_ms, BASE + STEP)
+        self.assertFalse(svc.complete(retry, FetchResult.success([]), self.now + 5000))
+        self.now += STEP
+        self.assertEqual(self.state(mid)["live_next_attempt_ms"], self.now)
+        self.assertIsNone(svc.planner.next_live("hyperliquid", self.now - 1))
+        svc.planner.sync(self.now)
+        job = svc.planner.next_live("hyperliquid", self.now)
+        self.assertEqual(job.start_ms, BASE + 2 * STEP)
         self.assertTrue(svc.complete(job, success(job), self.now))
         self.assertEqual(self.state(mid)["live_failures"], 0)
         self.assertEqual(self.state(mid)["live_next_attempt_ms"], 0)
+        gap, = svc.planner.gaps(mid, "5m")
+        self.assertEqual((gap.kind, gap.status, gap.start_ms, gap.end_ms),
+                         ("repair", "pending", BASE + STEP, BASE + 2 * STEP))
+
+    def test_new_live_requests_precede_retries_for_the_same_close(self):
+        ids = self.markets([Market("A", "AAA", listing_ms=BASE), Market("B", "BBB", listing_ms=BASE)])
+        self.seed(ids["BBB"], "BBB", BASE, BASE + STEP)
+        svc = self.service()
+        svc.planner.sync(self.now)
+        first = svc.planner.next_live("bybit", self.now)
+        self.assertEqual(first.symbol, "AAA")
+        svc.complete(first, FetchResult.retryable_failure("timeout"), self.now)
+        self.assertEqual(svc.planner.next_live("bybit", self.now + 5000).symbol, "BBB")
+        busy = [(ids["BBB"], "5m")]
+        self.assertEqual(svc.planner.next_live("bybit", self.now + 5000, busy).symbol, "AAA")
+
+    def test_hyperliquid_repeat_empty_repair_waits_only_with_retention_headroom(self):
+        self.config = replace(self.config, exchanges=("hyperliquid",))
+        floor = documented_history_floor("hyperliquid", "5m", self.now)
+        mid = self.markets([Market("A", "AAA", listing_ms=floor)], exchange="hyperliquid")["AAA"]
+        self.seed(mid, "AAA", floor, floor + STEP)
+        self.seed(mid, "AAA", BASE + STEP, BASE + 2 * STEP)
+        svc = self.service()
+        svc.planner.sync(self.now)
+        for start, expected_delay in ((floor + 20 * STEP, 3600000), (BASE, 86400000)):
+            job = CandleJob("hyperliquid", mid, "A", "AAA", "5m", start, start + STEP, "repair")
+            for now in (self.now, self.now + 1800000):
+                self.assertFalse(svc.complete(job, FetchResult.success([]), now))
+            gap = next(g for g in svc.planner.gaps(mid, "5m") if g.start_ms == start)
+            self.assertEqual((gap.next_attempt_ms - now, gap.status), (expected_delay, "pending"))
+            self.assertTrue(svc.complete(job, success(job), gap.next_attempt_ms))
+
+    def test_busy_repair_queue_leaves_turns_for_revisions_and_backfill(self):
+        self.config = replace(self.config, exchanges=("hyperliquid",),
+                              scheduling=replace(self.config.scheduling, revision_enabled=True))
+        mid = self.markets([Market("A", "AAA", listing_ms=BASE - 2 * STEP)], exchange="hyperliquid")["AAA"]
+        self.seed(mid, "AAA", BASE - STEP, BASE)
+        self.seed(mid, "AAA", BASE + STEP, BASE + 2 * STEP)
+        planner = self.service().planner
+        planner.sync(self.now)
+        self.registry.db.execute("UPDATE candle_series SET revision_due_ms=?", (self.now - 1,))
+        report = collector_status(self.config, self.registry, now=self.now)["exchanges"]["hyperliquid"]["intervals"]["5m"]
+        self.assertEqual(report["revision_checks_overdue"], 1)
+        kinds = [planner.next_background("hyperliquid", self.now).kind for _ in range(16)]
+        self.assertEqual(kinds.count("revision"), 3)
+        self.assertEqual(kinds.count("repair"), 12)
+        self.assertEqual(kinds[-1], "backfill")
 
     def test_documented_hyperliquid_retention_and_existing_older_history(self):
         self.config = replace(self.config, exchanges=("hyperliquid",))
@@ -1045,7 +1138,8 @@ class ExchangeAndRateTests(unittest.TestCase):
 
     def test_mexc_history_calibration_fails_open_on_disagreement_or_older_data(self):
         adapter = ExchangeAdapter("mexc", load_config(CONFIG))
-        for case in ("disagreement", "old_rows", "invalid", "empty", "complete", "failure", "hole"):
+        for case in ("disagreement", "old_rows", "invalid", "empty", "complete", "failure", "hole",
+                     "inconsistent_status", "untyped"):
             with self.subTest(case=case):
                 calls = []
 
@@ -1064,6 +1158,10 @@ class ExchangeAndRateTests(unittest.TestCase):
                     offset = 1000 + int(case == "disagreement" and job.symbol == "ETH_USDT")
                     if len(calls) > 2 and case == "old_rows":
                         return FetchResult.success([candle(job.start_ms)])
+                    if len(calls) > 2 and case == "inconsistent_status":
+                        return FetchResult(FetchStatus.SUCCESS_ROWS)
+                    if case == "untyped":
+                        return None
                     return FetchResult.success(candle(t) for t in range(
                         job.start_ms + offset * STEP, job.end_ms, STEP))
 

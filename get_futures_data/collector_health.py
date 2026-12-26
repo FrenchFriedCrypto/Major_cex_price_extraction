@@ -100,7 +100,8 @@ def collector_status(config, registry, *, now=None):
             }
             deferred = 0
             suspended, boundary = _boundary_status(db, config, exchange, interval, now)
-            actionable = {"ranges": 0, "candles": 0}
+            actionable = {kind: {"ranges": 0, "candles": 0} for kind in ("backfill", "repair")}
+            retry_wait = {"ranges": 0, "candles": 0}
             pc_backed = {"ranges": 0, "candles": 0}
             availability_deferred = {"ranges": 0, "candles": 0}
             for gap in db.execute(
@@ -109,23 +110,28 @@ def collector_status(config, registry, *, now=None):
                 key = gap["kind"] if gap["status"] == "pending" else gap["status"]
                 on_pc = "pc_backed" in gap.keys() and gap["pc_backed"]
                 candles = count_candles(interval, gap["start_ms"], gap["end_ms"])
-                if key == "backfill" and not on_pc:
-                    if gap["end_ms"] <= suspended.get(gap["market_id"], -1):
-                        boundary["suspended_ranges"] += 1
-                        boundary["suspended_candles"] += candles
-                        continue
-                    actionable["ranges"] += 1
-                    actionable["candles"] += candles
+                if key == "backfill" and not on_pc and gap["end_ms"] <= suspended.get(gap["market_id"], -1):
+                    boundary["suspended_ranges"] += 1
+                    boundary["suspended_candles"] += candles
+                    continue
                 gaps[key]["ranges"] += 1
                 gaps[key]["candles"] += candles
                 if on_pc:
                     pc_backed["ranges"] += 1
                     pc_backed["candles"] += candles
                 deferred += int(gap["status"] == "pending" and gap["next_attempt_ms"] > now)
+                remaining = candles
                 if floor is not None and gap["status"] == "pending" and gap["start_ms"] < floor:
+                    excluded = count_candles(interval, gap["start_ms"], min(gap["end_ms"], floor))
                     availability_deferred["ranges"] += 1
-                    availability_deferred["candles"] += count_candles(
-                        interval, gap["start_ms"], min(gap["end_ms"], floor))
+                    availability_deferred["candles"] += excluded
+                    remaining -= excluded
+                if key in actionable and not on_pc and remaining > 0:
+                    actionable[key]["ranges"] += 1
+                    actionable[key]["candles"] += remaining
+                    if gap["next_attempt_ms"] > now:
+                        retry_wait["ranges"] += 1
+                        retry_wait["candles"] += remaining
             report["intervals"][interval] = {
                 "active_series": len(active), "eligible_series": len(eligible),
                 "unscheduled_markets": max(0, report["markets"].get("active", 0)
@@ -147,12 +153,16 @@ def collector_status(config, registry, *, now=None):
                 "failed_jobs": sum(s["failed_jobs"] for s in active),
                 "live_retries_deferred": sum(s["live_next_attempt_ms"] > now for s in active),
                 "gap_ranges_deferred": deferred,
+                "revision_checks_overdue": sum(s["revision_due_ms"] <= now and s["last_verified_end_ms"] is not None
+                                               for s in eligible) if config.scheduling.revision_enabled else 0,
+                "actionable_backfill": actionable["backfill"],
+                "actionable_repair": actionable["repair"],
+                "actionable_retry_wait": retry_wait,
                 "history_availability": evidence,
                 "availability_deferred": availability_deferred,
                 "pc_archive_coverage_in_vm_gaps": pc_backed,
                 "gaps": gaps,
             }
-            if exchange == "bitget" and interval == "5m":
-                report["intervals"][interval].update(
-                    historical_boundary=boundary, actionable_backfill=actionable)
+            if exchange == "bitget" and interval in ("5m", "4h"):
+                report["intervals"][interval]["historical_boundary"] = boundary
     return base

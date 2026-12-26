@@ -42,6 +42,8 @@ retry_max_seconds = 3600
 empty_retry_seconds = 1800
 # Empty backfill/repair windows older than 24h remain pending, but may back off for a day.
 historical_empty_retry_max_seconds = 86400
+# Old, repeatedly empty pre-history on markets with a known listing. Zero disables.
+stale_backfill_retry_seconds = 604800
 terminal_retry_seconds = 300
 revision_candles = 12
 revision_cadence_seconds = 14400
@@ -80,7 +82,7 @@ hyperliquid = 5000
 [historical_boundary]
 enabled = true
 exchanges = ["bitget"]
-intervals = ["5m"]
+intervals = ["5m", "4h"]
 minimum_empty_attempts = 3
 minimum_observation_hours = 24
 probe_lookback_days = [1, 7, 30]

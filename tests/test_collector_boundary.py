@@ -1,7 +1,8 @@
-"""Offline checks for Bitget 5m history probes and reversible suspension."""
+"""Offline checks for Bitget history probes and reversible suspension."""
 
 from concurrent.futures import Future
 from dataclasses import replace
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -121,6 +122,47 @@ class BoundaryTests(unittest.TestCase):
         self.now = row["next_probe_ms"]
         self.empty_probes()
         self.assertEqual(self.evidence()["next_probe_ms"], self.now + 30 * DAY)
+
+    def test_adding_four_hour_probes_preserves_legacy_five_minute_evidence(self):
+        self.observe()
+        self.empty_probes()
+        legacy = replace(self.config.historical_boundary, intervals=("5m",))
+        policy = json.dumps([vars(legacy), 200 * STEP], sort_keys=True)
+        self.assertEqual(self.evidence()["policy"], policy)
+        self.restart()
+        self.assertEqual(self.evidence()["suspended_ms"], self.now)
+
+    def test_four_hour_probes_beyond_entire_batch_reopen_on_positive_sample(self):
+        step = 4 * 3600000
+        self.config = replace(self.config, intervals=("4h",),
+                              scheduling=replace(self.config.scheduling, history_start_ms=EDGE - 100 * DAY),
+                              historical_boundary=replace(self.config.historical_boundary, intervals=("4h",)))
+        self.now = EDGE + step + 30000
+        HotStore(self.registry).commit_window(
+            self.mid, "AAA", "4h", EDGE, EDGE + step, FetchResult.success([candle(EDGE)]), now_ms=self.now)
+        self.start()
+        for i in range(3):
+            if i:
+                self.now += DAY // 2
+            job = self.next_job("backfill")
+            self.assertEqual((job.interval, job.start_ms, job.end_ms), ("4h", EDGE - 200 * step, EDGE))
+            self.service.complete(job, EMPTY, self.now)
+        for days in (1, 7, 30):
+            probe = self.next_job("boundary_probe")
+            self.assertEqual(probe.end_ms, job.start_ms - days * DAY)
+            self.assertEqual(probe.start_ms, probe.end_ms - DAY)
+            self.service.complete(probe, EMPTY, self.now)
+        report = collector_status(self.config, self.registry, now=self.now)["exchanges"]["bitget"]["intervals"]["4h"]
+        self.assertEqual(report["historical_boundary"]["suspended_candles"], 600)
+        self.assertEqual(report["actionable_backfill"]["candles"], 0)
+        self.assertIsNone(self.planner.next_background("bitget", self.now + DAY))
+        self.now += 30 * DAY
+        probe = self.next_job("boundary_probe")
+        self.service.complete(probe, FetchResult.success([candle(probe.start_ms)]), self.now)
+        self.assertIsNone(self.evidence())
+        self.assertEqual(self.planner._coverage(self.mid, "4h"), [(EDGE, EDGE + step)])
+        retry = self.next_job("backfill")
+        self.assertEqual((retry.start_ms, retry.end_ms), (probe.start_ms, probe.start_ms + step))
 
     def test_revalidation_rediscovers_sparse_rows_and_schedules_exact_refetch(self):
         self.observe()
@@ -343,7 +385,7 @@ class BoundaryTests(unittest.TestCase):
         path = Path(self.config.data_directory) / "test.toml"
         path.write_text('[storage]\ndata_directory="test"\n')
         self.assertFalse(load_config(path).historical_boundary.enabled)
-        for option in ('enabled=1', 'exchanges=["bybit"]', 'intervals=["4h"]',
+        for option in ('enabled=1', 'exchanges=["bybit"]', 'intervals=["1h"]',
                        'minimum_empty_attempts=1', 'minimum_observation_hours=0',
                        'probe_lookback_days=[7,1]', 'probe_lookback_days=[1,1]',
                        'probe_candles=201', 'revalidation_days=0', 'bad_setting=1'):

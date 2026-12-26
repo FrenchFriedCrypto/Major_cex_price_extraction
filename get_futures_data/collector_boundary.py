@@ -1,4 +1,4 @@
-"""Temporary, per-lifecycle limits on speculative Bitget 5m backfills.
+"""Temporary, per-lifecycle limits on speculative Bitget backfills.
 
 Only the scheduler thread writes evidence. Probes never publish candles.
 A missing next_probe_ms means observing, a non-null suspended_ms means
@@ -8,12 +8,11 @@ withhold earlier backfills even while a revalidation is in progress.
 import json
 import logging
 
-from futures_common import FetchResult, FetchStatus, KlineValidationError, validate_raw_kline_rows
+from futures_common import INTERVAL_MS, FetchResult, FetchStatus, KlineValidationError, validate_raw_kline_rows
 
 
 LOG = logging.getLogger("futures-collector")
 DAY_MS = 86400000
-STEP_MS = 300000
 
 
 class HistoricalBoundaries:
@@ -23,12 +22,22 @@ class HistoricalBoundaries:
         self.retry_ms = config.scheduling.retry_max_seconds * 1000
         self.batch_limit = batch_limit
 
-    def _width(self):
-        return min(self.options.probe_candles, self.batch_limit("bitget", "5m")) * STEP_MS
+    def _plan(self, interval):
+        step = INTERVAL_MS[interval]
+        limit = self.batch_limit("bitget", interval)
+        # A 4h request can span 33 days. Sample beyond the original request,
+        # using at most one day per probe so the offsets cannot overlap.
+        offset = limit * step if interval == "4h" else 0
+        width = min(self.options.probe_candles, limit, DAY_MS // step) * step
+        return offset, width
 
-    def _policy(self):
-        # Never combine observations made with different probe plans.
-        return json.dumps([vars(self.options), self._width()], sort_keys=True)
+    def _policy(self, interval):
+        # Enabling another interval must preserve the original 5m fingerprint.
+        offset, width = self._plan(interval)
+        policy = [dict(vars(self.options), intervals=[interval]), width]
+        if offset:
+            policy.append(offset)
+        return json.dumps(policy, sort_keys=True)
 
     def _get(self, key):
         return self.db.execute(
@@ -64,13 +73,14 @@ class HistoricalBoundaries:
                 return None
             edge = b
         # Do not clip, repeat or skip a probe if the available span is too short.
-        if edge <= first and edge - self.options.probe_lookback_days[-1] * DAY_MS - self._width() >= start:
+        offset, width = self._plan(key[1])
+        if edge <= first and edge - offset - self.options.probe_lookback_days[-1] * DAY_MS - width >= start:
             return edge
         return None
 
     def reconcile(self, key):
         row = self._get(key)
-        if row and (not self.options.enabled or row["policy"] != self._policy()
+        if row and (not self.options.applies("bitget", key[1]) or row["policy"] != self._policy(key[1])
                     or row["boundary_ms"] != self._edge(key)):
             self.discard(key)
 
@@ -102,12 +112,13 @@ class HistoricalBoundaries:
                VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(market_id,interval) DO UPDATE SET
                last_empty_ms=excluded.last_empty_ms,empty_count=excluded.empty_count,
                next_probe_ms=excluded.next_probe_ms""",
-            (*key, edge, self._policy(), first, now, count, now if ready else None))
+            (*key, edge, self._policy(job.interval), first, now, count, now if ready else None))
 
     def window(self, row):
-        offset = self.options.probe_lookback_days[row["probe_index"]]
-        end = row["boundary_ms"] - offset * DAY_MS
-        return end - self._width(), end
+        offset, width = self._plan(row["interval"])
+        days = self.options.probe_lookback_days[row["probe_index"]]
+        end = row["boundary_ms"] - offset - days * DAY_MS
+        return end - width, end
 
     @staticmethod
     def _validate(job, result):
@@ -141,8 +152,8 @@ class HistoricalBoundaries:
             return ()
         if opens:
             self.discard(key)
-            LOG.info("historical_boundary_reopened symbol=%s boundary_ms=%s",
-                     job.symbol, row["boundary_ms"])
+            LOG.info("historical_boundary_reopened symbol=%s interval=%s boundary_ms=%s",
+                     job.symbol, job.interval, row["boundary_ms"])
             return opens
         index = row["probe_index"] + 1
         next_due = now
@@ -151,8 +162,8 @@ class HistoricalBoundaries:
             index = 0
             suspended = now
             next_due = now + self.options.revalidation_days * DAY_MS
-            LOG.info("historical_boundary_suspended symbol=%s boundary_ms=%s next_probe_ms=%s",
-                     job.symbol, row["boundary_ms"], next_due)
+            LOG.info("historical_boundary_suspended symbol=%s interval=%s boundary_ms=%s next_probe_ms=%s",
+                     job.symbol, job.interval, row["boundary_ms"], next_due)
         self.db.execute(
             """UPDATE historical_boundaries SET probe_index=?,next_probe_ms=?,suspended_ms=?,
                last_error=NULL WHERE market_id=? AND interval=?""",
