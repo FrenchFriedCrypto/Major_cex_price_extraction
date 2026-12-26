@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Slippage monitor · Alphacube</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to dashboard</a>
+  <header class="topbar"><a href="/" class="brand"><span class="mark" aria-hidden="true">◇</span> ALPHACUBE <span class="brand-separator">/</span> <span class="muted">Market intelligence</span></a><span class="readonly">Read-only data</span></header>
+  <main id="main">
+    <div class="heading"><div><div class="eyebrow">BINANCE · USDT PERPETUALS</div><h1>Slippage monitor<span class="title-dot">.</span></h1><p class="subtitle">Visible-book execution estimates, from collection to market detail.</p></div><div class="actions"><span id="connection" class="connection" role="status">Connecting…</span><button id="refresh" type="button">↻ Refresh</button><label class="toggle"><input id="auto" type="checkbox" checked> Auto · 15s</label></div></div>
+    <div id="error" class="notice error" role="alert" hidden></div>
+    <div id="scope" class="scope" role="status">Loading the latest measurements…</div>
+    <form id="filters" class="filters" aria-label="Filter observations">
+      <input id="market-exact" name="exact" type="hidden" value="">
+      <label class="market-filter">Market search<input id="market" name="market" type="search" placeholder="All markets, e.g. BTC" maxlength="40" autocomplete="off"></label>
+      <label>Time window<select id="minutes" name="minutes"><option value="">Loaded window</option value="15">Last 15 minutes</option><option value="60">Last hour</option><option value="360">Last 6 hours</option><option value="1440">Last 24 hours</option></select></label>
+      <label>Order side<select id="side" name="side"><option value="">Buy + sell</option><option value="buy">Buy</option><option value="sell">Sell</option></select></label>
+      <label>Requested size<select id="size" name="size"><option value="">All collected sizes</option></select></label>
+      <label>Outcome<select id="status" name="status"><option value="">All outcomes</option><option value="ok">Full fill</option><option value="insufficient_depth">Insufficient depth</option><option value="invalid_size">Invalid size</option><option value="unavailable">Unavailable</option></select></label>
+      <button id="reset-filters" class="subtle" type="button">Reset</button>
+    </form>
+    <div id="empty" class="notice" hidden></div>
+    <section class="stats" aria-label="Summary statistics">
+      <article class="stat"><div class="stat-label">Observations</div><div id="observations" class="stat-value">—</div><div id="market-count" class="stat-note">Across collected markets</div></article>
+      <article class="stat"><div class="stat-label">Full fill rate</div><div id="fill-rate" class="stat-value teal">—</div><div id="full-count" class="stat-note">Successful simulations</div></article>
+      <article class="stat"><div class="stat-label">Mean slippage <span>bps</span></div><div id="mean" class="stat-value">—</div><div id="median" class="stat-note">Median —</div></article>
+      <article class="stat"><div class="stat-label">95th percentile <span>bps</span></div><div id="p95" class="stat-value amber">—</div><div id="worst" class="stat-note">Worst —</div></article>
+      <article class="stat"><div class="stat-label">Weighted slippage <span>bps</span></div><div id="weighted" class="stat-value">—</div><div class="stat-note">By reference notional in USD</div></article>
+      <article class="stat"><div class="stat-label">Mean spread <span>bps</span></div><div id="spread" class="stat-value">—</div><div id="impact" class="stat-note">Depth impact —</div></article>
+    </section>
+    <div class="metric-note">Slippage statistics use full fills only, relative to the midpoint, excluding fees. Positive = worse execution. 1 bp = 0.01%.</div>
+    <div class="chart-grid">
+      <section class="panel"><div class="panel-heading"><div><h2>Slippage over time</h2><p id="trend-note">Mean by side · UTC</p></div><div class="legend"><span class="buy">Buy</span><span class="sell">Sell</span></div></div><div id="trend" class="chart" aria-label="Mean slippage over time"></div></section>
+      <section class="panel"><div class="panel-heading"><div><h2>Order size impact</h2><p>Mean slippage by requested size · bps</p></div><div class="legend"><span class="buy">Buy</span><span class="sell">Sell</span></div></div><div id="size-chart" class="size-chart"></div></section>
+    </div>
+    <section class="panel market-panel"><div class="panel-heading"><div><h2>Market breakdown <span id="market-badge" class="badge">0</span></h2><p>Compare markets in the selected window. Select a market to drill in.</p></div><button id="export" class="subtle" type="button" disabled>↓ Export markets</button></div>
+      <div class="table-scroll"><table id="markets-table"><caption class="sr-only">Market statistics for the selected filters. Column buttons change sorting.</caption><thead><tr>
+        <th scope="col"><button data-sort="symbol">Market ↕</button></th><th scope="col" class="numeric"><button data-sort="observations">Samples ↕</button></th><th scope="col" class="numeric"><button data-sort="complete_pct">Full fill % ↕</button></th><th scope="col" class="numeric"><button data-sort="mean_bps">Mean bps ↕</button></th><th scope="col" class="numeric"><button data-sort="p95_bps">P95 bps ↕</button></th><th scope="col" class="numeric"><button data-sort="buy_bps">Buy bps ↕</button></th><th scope="col" class="numeric"><button data-sort="sell_bps">Sell bps ↕</button></th><th scope="col" class="numeric"><button data-sort="mean_cost_usd">Mean cost USD ↕</button></th><th scope="col" class="numeric">Partial / invalid / unavailable</th><th scope="col">Latest · UTC</th>
+      </tr></thead><tbody id="markets-body"></tbody></table></div>
+    </section>
+    <div class="health-grid">
+      <section class="panel"><div class="panel-heading"><div><h2>Collection outcomes</h2><p>Every side and requested size counts as one observation.</p></div></div><div id="outcomes" class="outcomes"></div><div id="sources" class="source-note"></div></section>
+      <section class="panel"><div class="panel-heading"><div><h2>Unsuccessful observations</h2><p>Recorded reasons for partial, invalid, or unavailable results.</p></div></div><div id="reasons" class="reasons"></div></section>
+    </div>
+    <section class="panel"><div class="panel-heading"><div><h2>Observation explorer</h2><p>Newest first · select Details for every field, including partial estimates and fees.</p></div><div class="pagination"><button id="previous" aria-label="Previous page" disabled>←</button><span id="page-label">Page 1 of 1</span><button id="next" aria-label="Next page" disabled>→</button></div></div>
+      <div class="table-scroll"><table><caption class="sr-only">Collected observations, newest first</caption><thead><tr><th scope="col">Sample time · UTC</th><th scope="col">Market</th><th scope="col">Side</th><th scope="col">Requested size</th><th scope="col">Outcome</th><th scope="col" class="numeric">Slippage bps</th><th scope="col" class="numeric">Fill %</th><th scope="col" class="numeric">Book age ms</th><th scope="col">Source</th><th scope="col">Record</th></tr></thead><tbody id="observations-body"></tbody></table></div>
+    </section>
+    <footer><details><summary>How to read this dashboard</summary><p>These are hypothetical market orders against the visible book. Each size and side is simulated independently; observation counts and estimated costs are not executed trades, traded volume, or realized costs.</p><p>Mean, median, P95 (linear interpolation), and worst slippage exclude partial fills, invalid sizes, and unavailable observations. Weighted slippage is 10,000 × summed slippage cost USD ÷ summed reference notional USD, for full fills with both values. Mean spread and depth impact also use full fills. All-size averages mix order sizes; select one size for market comparisons.</p><p>The dashboard reads the latest configured number of stored rows before applying filters. Earlier history and markets outside that window are excluded; its oldest cycle may be partial. Time filters use the snapshot refresh time. Increase coverage with the server's --max-rows option (up to 1,000,000). Charts and tables use the same filters.</p><p>Display statistics use floating-point approximations. Record details preserve exact stored decimal text. USD conversion is either assumed USDT parity or the collector's configured rate, as recorded below. Null values are shown as a dash, never zero.</p></details><span id="conversion-note">Waiting for conversion metadata.</span></footer>
+  </main>
+  <dialog id="record-dialog" aria-labelledby="record-title"><div class="dialog-heading"><div><div class="eyebrow">ORIGINAL STORED VALUES</div><h2 id="record-title">Observation details</h2></div><button id="close-dialog" aria-label="Close observation details">✕</button></div><dl id="record-fields"></dl></dialog>
+</body>
+</html>
