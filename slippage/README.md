@@ -176,9 +176,9 @@ automatic mentions. See the [Discord webhook API](https://docs.discord.com/devel
 
 ## OPTIMAX
 
-Set `OPTIMAX = True` in `collect_slippage.py` to make compact collection the
-default. It ships set to `False`. The command-line switches `--optimax` and
-`--no-optimax` override that setting for one run. Restart to change modes.
+The collector defaults to compact storage with `OPTIMAX = True`. Pass
+`--no-optimax` for detailed storage on a single run. The `--optimax` switch
+explicitly selects compact storage. Restart to change modes.
 
 Every sampled symbol, side and requested size gets one result per cycle, even
 when the book has not changed. The same rule applies to both collection modes.

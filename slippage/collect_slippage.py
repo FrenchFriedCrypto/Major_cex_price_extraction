@@ -57,7 +57,7 @@ except ModuleNotFoundError as exc:
 LOG = logging.getLogger("slippage")
 LOG_PATH = ROOT / "logs" / "collect_slippage.log"
 DEFAULT_SYMBOLS_CSV = Path(__file__).resolve().with_name("binance_symbols.csv")
-OPTIMAX = False  # Set True for slippage-only storage. CLI flags override this.
+OPTIMAX = True  # Save slippage only by default. Use --no-optimax for detailed storage.
 # Prefer the environment variable so the private webhook token stays out of Git.
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "https://discord.com/api/webhooks/1586305771870752829/eIozK874dnCD1euCIfD6VhEI82f9VfQeeYV3FgDTojQOq4xP6npGfHSUDb8l36RW1mnp")
 MAX_SYMBOLS = 1024

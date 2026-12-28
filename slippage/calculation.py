@@ -165,7 +165,7 @@ def measure(
     fee_bps: Decimal | None = None,
     source: str = "websocket",
     reason: str | None = None,
-    optimax: bool = False,
+    optimax: bool = True,
 ) -> dict:
     if side not in {"buy", "sell"}:
         raise ValueError("unsupported side")

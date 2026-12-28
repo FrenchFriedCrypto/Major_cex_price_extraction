@@ -98,11 +98,11 @@ def test_explicit_symbols_and_batch_override_replace_csv(tmp_path, monkeypatch):
 
 def test_flags(monkeypatch):
     args = ["--symbols", "XUSDT"]
-    assert not cli.parse_args(args).optimax
-    assert cli.parse_args([*args, "--optimax"]).optimax
-    monkeypatch.setattr(cli, "OPTIMAX", True)
     assert cli.parse_args(args).optimax
     assert not cli.parse_args([*args, "--no-optimax"]).optimax
+    monkeypatch.setattr(cli, "OPTIMAX", False)
+    assert not cli.parse_args(args).optimax
+    assert cli.parse_args([*args, "--optimax"]).optimax
 
 
 def test_exchange_clock_corrects_pc_drift_and_survives_clock_changes():
@@ -278,6 +278,7 @@ def test_missing_maximums_do_not_exclude_a_market_or_disable_minimums():
             sample_ms=T,
             now_monotonic=1.005,
             max_age=3,
+            optimax=False,
         )
         for value in ("0.1", "0.2", "1")
     ]
@@ -1059,6 +1060,7 @@ def test_new_precision_full_and_partial_rows(tmp_path):
             rate=D("0.9995"),
             method="configured_rate",
             fee_bps=D("2.345"),
+            optimax=False,
         )
         for amount in ("303.999", "1000.12345")
     ]
@@ -1135,6 +1137,7 @@ def test_near_full_ratio_does_not_change_fill_or_lot_size():
         sample_ms=T,
         now_monotonic=1.005,
         max_age=3,
+        optimax=False,
     )
     assert row["effective_quantity"] == D("1.000000000012")
     assert row["unfilled_quantity"] == D("0.000000000001")

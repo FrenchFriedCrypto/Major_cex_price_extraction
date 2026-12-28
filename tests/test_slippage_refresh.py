@@ -501,7 +501,7 @@ def test_missing_warnings_are_per_symbol_and_rearm_after_recovery():
 
 def test_transient_rebuild_and_quiet_cycle_only_log_locally(tmp_path):
     path = tmp_path / "noise.sqlite3"
-    args = cli.parse_args(["--symbols", MARKET.symbol, "--db", str(path),
+    args = cli.parse_args(["--no-optimax", "--symbols", MARKET.symbol, "--db", str(path),
                            "--samples", "6", "--interval", ".001", "--quantities", "1"])
     cycles = iter(["coverage_rebuilding", None, "quiet_market", None,
                    "quiet_market", "quiet_market"])
