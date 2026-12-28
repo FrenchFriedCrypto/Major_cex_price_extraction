@@ -11,12 +11,44 @@ class LocalBook:
         self.asks = dict(snapshot.asks)
         self.bid_floor = min(self.bids)
         self.ask_ceiling = max(self.asks)
+        # A thin market may have fewer than depth_limit levels to begin with.
+        self.low_bids = len(self.bids) // 4
+        self.low_asks = len(self.asks) // 4
+        self.high_levels = (7 * depth_limit + 3) // 4
         self.last_id = snapshot.update_id
         self.event_ms = snapshot.event_ms
         self.receipt_ms = snapshot.receipt_ms
         self.receipt_monotonic = snapshot.receipt_monotonic
         self.depth_limit = depth_limit
         self.synchronized = False
+
+    def needs_refresh(self) -> bool:
+        """Leave room before one side empties or reaches the 2x safety cap."""
+        return (
+            len(self.bids) <= self.low_bids
+            or len(self.asks) <= self.low_asks
+            or max(len(self.bids), len(self.asks)) >= self.high_levels
+        )
+
+    def refreshed(self, snapshot: BookView, symbol: str, events) -> "LocalBook":
+        """Replay the buffered stream into an independent, equally current book."""
+        candidate = LocalBook(snapshot, self.depth_limit)
+        for change, receipt_ms, received in events:
+            candidate.apply(change, symbol, receipt_ms, received)
+        if not candidate.synchronized or candidate.last_id != self.last_id:
+            raise Unavailable("refresh_alignment_gap")
+        # At the same update ID both books must agree wherever both have
+        # complete coverage. The snapshot may legitimately reach farther.
+        floor = max(self.bid_floor, candidate.bid_floor)
+        ceiling = min(self.ask_ceiling, candidate.ask_ceiling)
+        if (
+            {p: q for p, q in self.bids.items() if p >= floor}
+            != {p: q for p, q in candidate.bids.items() if p >= floor}
+            or {p: q for p, q in self.asks.items() if p <= ceiling}
+            != {p: q for p, q in candidate.asks.items() if p <= ceiling}
+        ):
+            raise Unavailable("refresh_depth_mismatch")
+        return candidate
 
     def apply(
         self, event: dict, symbol: str, receipt_ms: int, monotonic: float

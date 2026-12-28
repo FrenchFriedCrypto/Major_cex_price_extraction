@@ -4,6 +4,7 @@ const $ = id => document.getElementById(id);
 const labels = {ok: "Full fill", insufficient_depth: "Insufficient depth", invalid_size: "Invalid size", unavailable: "Unavailable"};
 const state = {data: null, page: 1, sort: "mean_bps", direction: -1, request: 0, controller: null, timer: null};
 const fmt = (value, digits = 2) => value === null || value === undefined || !Number.isFinite(Number(value)) ? "—" : Number(value).toLocaleString("en-US", {minimumFractionDigits: digits, maximumFractionDigits: digits});
+const fmtBps = value => fmt(value, state.data.precision.slippage_bps);
 const utc = (value, short = false) => value == null ? "—" : new Date(value).toISOString().replace("T", " ").slice(short ? 11 : 0, 19);
 const sizeLabel = (mode, value) => mode === "reference_notional_usd" ? `$${fmt(value, Number(value) % 1 ? 2 : 0)}` : `${value} base units`;
 const text = (id, value) => { $(id).textContent = value; };
@@ -51,7 +52,7 @@ function renderTrend(data) {
       if (p[side] === null) { previous = null; continue; }
       if (previous && p.time_ms - previous.time_ms <= data.bucket_ms) svg.append(svgNode("line", {x1: x(previous.time_ms), y1: y(previous[side]), x2: x(p.time_ms), y2: y(p[side]), class: `series-${side}`, "stroke-width": 2, "fill": "none"}));
       const dot = svgNode("circle", {cx: x(p.time_ms), cy: y(p[side]), r: 2.6, class: `series-${side}`});
-      dot.append(svgNode("title", {}, `${utc(p.time_ms)} UTC · ${side}: ${fmt(p[side])} bps`)); svg.append(dot); previous = p;
+      dot.append(svgNode("title", {}, `${utc(p.time_ms)} UTC · ${side}: ${fmtBps(p[side])} bps`)); svg.append(dot); previous = p;
     }
   }
   const times = start === end ? [start] : [start, (start + end) / 2, end];
@@ -67,11 +68,11 @@ function renderSizes(data) {
   for (const size of data.sizes) {
     const row = element("div", undefined, "size-row");
     row.append(element("div", sizeLabel(size.mode, size.size), "size-label"));
-    const svg = svgNode("svg", {viewBox: "0 0 280 36", role: "img", "aria-label": `Buy ${fmt(size.buy_bps)} bps; sell ${fmt(size.sell_bps)} bps`});
+    const svg = svgNode("svg", {viewBox: "0 0 295 36", role: "img", "aria-label": `Buy ${fmtBps(size.buy_bps)} bps; sell ${fmtBps(size.sell_bps)} bps`});
     ["buy", "sell"].forEach((side, i) => {
       const value = size[`${side}_bps`], yy = i * 18;
       if (value !== null) svg.append(svgNode("rect", {x: Math.min(x(0), x(value)), y: yy + 2, width: Math.max(1, Math.abs(x(value) - x(0))), height: 9, rx: 2, fill: side === "buy" ? "#5edbc0" : "#edbb69", opacity: .85}));
-      svg.append(svgNode("text", {x: 215, y: yy + 11}, fmt(value)));
+      svg.append(svgNode("text", {x: 215, y: yy + 11}, fmtBps(value)));
     });
     row.append(svg); target.append(row);
   }
@@ -94,7 +95,8 @@ function renderMarkets() {
     link.title = `Filter to ${market.symbol}`;
     link.addEventListener("click", () => { $("market").value = market.symbol; $("market-exact").value = "1"; filtersChanged(); $("market").focus(); });
     cell(tr, link); cell(tr, fmt(market.observations, 0), "numeric"); cell(tr, fmt(market.complete_pct, 1), "numeric");
-    for (const key of ["mean_bps", "p95_bps", "buy_bps", "sell_bps", "mean_cost_usd"]) cell(tr, fmt(market[key]), "numeric");
+    for (const key of ["mean_bps", "p95_bps", "buy_bps", "sell_bps"]) cell(tr, fmtBps(market[key]), "numeric");
+    cell(tr, fmt(market.mean_cost_usd, state.data.precision.cost), "numeric");
     cell(tr, ["insufficient_depth", "invalid_size", "unavailable"].map(k => fmt(market.statuses[k], 0)).join(" / "), "numeric muted");
     cell(tr, utc(market.latest_ms, true), "muted"); fragment.append(tr);
   }
@@ -109,10 +111,11 @@ function renderObservations(data) {
     cell(tr, utc(observation.sample_time_ms)); cell(tr, observation.symbol);
     cell(tr, observation.side, observation.side); cell(tr, sizeLabel(observation.sizing_mode, observation.size_key));
     const status = element("span", labels[observation.status] || observation.status, `status ${observation.status}`);
-    status.title = observation.reason || "Full order filled in the simulation"; cell(tr, status);
-    cell(tr, fmt(observation.status === "ok" ? observation.slippage_bps : null), "numeric");
-    cell(tr, fmt(observation.fill_ratio == null ? null : Number(observation.fill_ratio) * 100, 1), "numeric");
-    cell(tr, fmt(observation.book_age_ms, 0), "numeric"); cell(tr, observation.source, "muted");
+    status.title = observation.reason || labels[observation.status]; cell(tr, status);
+    cell(tr, fmtBps(observation.status === "ok" ? observation.slippage_bps : null), "numeric");
+    const fill = observation.fill_ratio == null ? null : Number(observation.fill_ratio) * 100;
+    cell(tr, observation.status === "insufficient_depth" && fill === 100 ? "<100" : fmt(fill, 1), "numeric");
+    cell(tr, fmt(observation.book_age_ms, 0), "numeric"); cell(tr, observation.source ?? "—", "muted");
     const button = element("button", "Details", "details-button");
     button.setAttribute("aria-label", `Details for ${observation.symbol} ${observation.side} ${observation.size_key} at ${utc(observation.sample_time_ms)}`);
     button.addEventListener("click", () => {
@@ -144,9 +147,9 @@ function render(data) {
   text("empty", scope.loaded_rows ? "No observations match these filters. Reset the filters or choose a wider time window." : "The collector database is empty. New measurements will appear automatically after the collector commits a cycle.");
   text("observations", fmt(s.observations, 0)); text("market-count", `${fmt(s.markets, 0)} markets in selection`);
   text("fill-rate", s.complete_pct === null ? "—" : `${fmt(s.complete_pct, 1)}%`); text("full-count", `${fmt(s.statuses.ok, 0)} complete simulations`);
-  text("mean", fmt(s.mean_bps)); text("median", `Median ${fmt(s.median_bps)} bps`);
-  text("p95", fmt(s.p95_bps)); text("worst", `Worst ${fmt(s.worst_bps)} bps`);
-  text("weighted", fmt(s.weighted_bps)); text("spread", fmt(s.mean_spread_bps)); text("impact", `Depth impact ${fmt(s.mean_depth_bps)} bps`);
+  text("mean", fmtBps(s.mean_bps)); text("median", `Median ${fmtBps(s.median_bps)} bps`);
+  text("p95", fmtBps(s.p95_bps)); text("worst", `Worst ${fmtBps(s.worst_bps)} bps`);
+  text("weighted", fmtBps(s.weighted_bps)); text("spread", fmt(s.mean_spread_bps, data.precision.spread_bps)); text("impact", `Depth impact ${fmt(s.mean_depth_bps, data.precision.depth_impact_bps)} bps`);
   text("market-badge", fmt(s.markets, 0)); text("trend-note", `Mean by side · ${data.bucket_ms / 60000} min buckets · UTC`);
   renderTrend(data); renderSizes(data); renderMarkets(); renderObservations(data);
   $("outcomes").replaceChildren(...Object.entries(labels).map(([key, label]) => {
@@ -156,7 +159,10 @@ function render(data) {
   $("reasons").replaceChildren(...data.reasons.map(r => {
     const item = element("div", undefined, "reason"); item.append(element("span", r.reason.replaceAll("_", " ")), element("span", fmt(r.count, 0))); return item;
   }));
-  if (!data.reasons.length) placeholder($("reasons"), "No unsuccessful observations in this selection.");
+  if (!data.reasons.length) placeholder($("reasons"), scope.optimax_rows ? "OPTIMAX keeps outcomes without detailed reasons." : "No unsuccessful observations in this selection.");
+  if (scope.optimax_rows) {
+    $("scope").append(` · ${fmt(scope.optimax_rows, 0)} selected OPTIMAX observations have slippage and outcome only. Other metrics use detailed observations.`);
+  }
   text("conversion-note", "USD conversion · " + (Object.entries(data.conversions).map(([key, value]) => `${key.replaceAll("_", " ")}: ${fmt(value, 0)}`).join(" · ") || "No metadata in selection."));
   $("export").disabled = !data.markets.length;
 }

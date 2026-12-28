@@ -6,24 +6,39 @@ The row limit is applied BEFORE filters, so every view describes the same window
 
 from __future__ import annotations
 
-from collections import Counter, OrderedDict, defaultdict, namedtuple
-from contextlib import closing
 import math
-from pathlib import Path
 import sqlite3
 import threading
 import time
+from collections import Counter, OrderedDict, defaultdict, namedtuple
+from contextlib import closing
+from pathlib import Path
 from urllib.parse import parse_qs
 
-from .calculation import FIELDS, SCHEMA_VERSION
-from .storage import APPLICATION_ID
+from .calculation import OPTIMAX_FIELDS
+from .precision import COST_DP, DEPTH_IMPACT_BPS_DP, SLIPPAGE_BPS_DP, SPREAD_BPS_DP
+from .schema import DEFAULT_DB, STATUSES, database_version
 
-DEFAULT_DB = Path(__file__).resolve().parents[2] / "Strategies/data/slippage/measurements.sqlite3"
-STATUSES = ("ok", "insufficient_depth", "invalid_size", "unavailable")
 PAGE_SIZE = 50
-COLUMNS = """rowid sample_time_ms symbol side sizing_mode size_key status reason source
-conversion_method slippage_bps slippage_cost_usd reference_notional_usd spread_bps
-depth_impact_bps fill_ratio book_age_ms""".split()
+COLUMNS = [
+    "rowid",
+    "sample_time_ms",
+    "symbol",
+    "side",
+    "sizing_mode",
+    "size_key",
+    "status",
+    "reason",
+    "source",
+    "conversion_method",
+    "slippage_bps",
+    "slippage_cost_usd",
+    "reference_notional_usd",
+    "spread_bps",
+    "depth_impact_bps",
+    "fill_ratio",
+    "book_age_ms",
+]
 Observation = namedtuple("Observation", COLUMNS)
 
 
@@ -62,7 +77,7 @@ def summarize(rows):
     weighted = [
         r
         for r in complete
-        if r.slippage_cost_usd is not None
+        if r.slippage_bps is not None
         and r.reference_notional_usd is not None
         and r.reference_notional_usd > 0
     ]
@@ -78,7 +93,9 @@ def summarize(rows):
         "p95_bps": percentile(values, 0.95),
         "worst_bps": values[-1] if values else None,
         "weighted_bps": (
-            math.fsum(r.slippage_cost_usd for r in weighted) / notional * 10000
+            # A nonzero BPS value can have a cost below half a cent.
+            math.fsum(r.slippage_bps * r.reference_notional_usd for r in weighted)
+            / notional
         )
         if notional
         else None,
@@ -144,17 +161,13 @@ class DashboardData:
             ) from exc
         try:
             connection.execute("PRAGMA query_only=ON")
-            if (
-                connection.execute("PRAGMA application_id").fetchone()[0]
-                != APPLICATION_ID
-                or connection.execute("PRAGMA user_version").fetchone()[0]
-                != SCHEMA_VERSION
-                or [r[1] for r in connection.execute("PRAGMA table_info(measurements)")]
-                != FIELDS
-            ):
+            try:
+                if not database_version(connection):
+                    raise ValueError("Empty database")
+            except ValueError as exc:
                 raise DashboardError(
                     "This file is not a supported slippage measurements database."
-                )
+                ) from exc
             deadline = time.monotonic() + 10
             connection.set_progress_handler(
                 lambda: int(time.monotonic() > deadline), 10000
@@ -274,12 +287,26 @@ class DashboardData:
                     f"SELECT rowid,* FROM measurements WHERE rowid IN ({','.join('?' for _ in ids)})",
                     ids,
                 ).fetchall()
-                lookup = {r["rowid"]: dict(r) for r in fetched}
+                lookup = {
+                    r["rowid"]: (
+                        dict(r)
+                        if r["measurement_id"] is not None
+                        else {k: r[k] for k in ("rowid", *OPTIMAX_FIELDS)}
+                    )
+                    for r in fetched
+                }
                 observations = [lookup[i] for i in ids if i in lookup]
         return {
+            "precision": {
+                "slippage_bps": SLIPPAGE_BPS_DP,
+                "spread_bps": SPREAD_BPS_DP,
+                "depth_impact_bps": DEPTH_IMPACT_BPS_DP,
+                "cost": COST_DP,
+            },
             "scope": {
                 "database": self.path.name,
                 "loaded_rows": len(self.rows),
+                "optimax_rows": sum(r.source is None for r in rows),
                 "max_rows": self.max_rows,
                 "truncated": self.truncated,
                 "start_ms": min((r.sample_time_ms for r in self.rows), default=None),
@@ -297,9 +324,13 @@ class DashboardData:
             "sizes": size_stats,
             "trend": trend,
             "bucket_ms": bucket_ms,
-            "sources": dict(Counter(r.source for r in rows)),
+            "sources": dict(Counter(r.source for r in rows if r.source is not None)),
             "conversions": dict(
-                Counter(r.conversion_method or "unavailable" for r in rows)
+                Counter(
+                    r.conversion_method or "unavailable"
+                    for r in rows
+                    if r.source is not None
+                )
             ),
             "reasons": [
                 {"reason": reason, "count": count}

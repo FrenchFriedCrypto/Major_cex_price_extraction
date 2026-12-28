@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
-from dataclasses import dataclass
-from email.utils import parsedate_to_datetime
 import json
 import logging
 import math
-import random
 import time
+from collections import deque
+from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 
 import aiohttp
 
@@ -18,13 +17,65 @@ from .book import LocalBook
 from .model import BookView, Unavailable, snapshot_view
 
 LOG = logging.getLogger(__name__)
+CONNECTION_SPACING = 1.1
+REBUILD_ERRORS = frozenset(
+    {
+        "coverage_exhausted",
+        "coverage_movement_resync",
+        "coverage_capacity_resync",
+        "websocket_buffer_overflow",
+        "snapshot_alignment_gap",
+    }
+)
+MAX_REBUILDS_PER_MINUTE = 3
+REFRESH_COOLDOWN = 30.0
+REFRESH_SPACING = 2.0
+CLOCK_SYNC_INTERVAL = 600
 REST_URL = "https://fapi.binance.com"
 WS_URL = "wss://fstream.binance.com/public/ws/"
+COMBINED_WS_URL = "wss://fstream.binance.com/public/stream?streams="
+DEFAULT_SYMBOLS_PER_CONNECTION = 75
+MAX_CONNECTIONS = 16
+SOCKET_LIFETIME = 23 * 3600
 DEPTH_WEIGHTS = {5: 2, 10: 2, 20: 2, 50: 2, 100: 5, 500: 10, 1000: 20}
+SNAPSHOT_WAIT_REASONS = frozenset(
+    {"rest_cooldown", "rest_weight_budget", "rest_http_429", "rest_http_418"}
+)
 
 
 def utc_ms() -> int:
     return time.time_ns() // 1_000_000
+
+
+class ExchangeClock:
+    """Map monotonic time to Binance UTC for one collector session."""
+
+    def __init__(self):
+        self._offset_ms: float | None = None
+        self._last_ms = 0
+
+    def synchronize(self, server_ms: int, sent: float, received: float) -> None:
+        if type(server_ms) is not int or not 10**12 <= server_ms < 10**13:
+            raise Unavailable("invalid_server_time")
+        if not 0 <= received - sent <= 1:
+            raise Unavailable("server_time_round_trip_too_long")
+        # The server timestamp was produced between send and receipt. Estimate
+        # the midpoint without including time spent waiting for the REST budget.
+        self._offset_ms = server_ms - (sent + received) * 500
+        LOG.info(
+            "Binance clock synchronized. Offset from PC %+d ms, round trip %.0f ms.",
+            self.now_ms(received) - utc_ms(),
+            (received - sent) * 1000,
+        )
+
+    def now_ms(self, monotonic: float | None = None) -> int:
+        if self._offset_ms is None:
+            return utc_ms()
+        if monotonic is None:
+            monotonic = time.monotonic()
+        # Small changes in network latency at refresh must not reverse time.
+        self._last_ms = max(self._last_ms, round(monotonic * 1000 + self._offset_ms))
+        return self._last_ms
 
 
 def retry_after(headers, default: float, now: float | None = None) -> float:
@@ -117,19 +168,23 @@ class PublicClient:
         budget: RequestBudget | None = None,
     ):
         self.session, self.timeout = session, timeout
+        self.clock = ExchangeClock()
         self.budget = budget or RequestBudget()
         self.lock = asyncio.Lock()
+        self.snapshot_lock = asyncio.Lock()
         self.failures = 0
 
     async def get(
         self, path: str, *, params: dict | None = None, weight: int = 1
-    ) -> tuple:
-        if path not in {"/fapi/v1/exchangeInfo", "/fapi/v1/depth"}:
+    ) -> tuple[dict, float, float]:
+        """Return the response and monotonic send and receipt times."""
+        if path not in {"/fapi/v1/exchangeInfo", "/fapi/v1/time", "/fapi/v1/depth"}:
             raise ValueError(
-                "Only public exchange information and depth GETs are permitted"
+                "Only public exchange information, time and depth GETs are permitted"
             )
         async with self.lock:
             await self.budget.reserve(weight)
+            sent = time.monotonic()
             try:
                 async with self.session.get(
                     REST_URL + path,
@@ -155,12 +210,12 @@ class PublicClient:
                         body.extend(chunk)
                         if len(body) > 8 * 1024 * 1024:
                             raise Unavailable("rest_payload_too_large")
-                    receipt, monotonic = utc_ms(), time.monotonic()
+                    received = time.monotonic()
                     payload = json.loads(body)
                     if not isinstance(payload, dict):
                         raise Unavailable("malformed_rest_response")
                     self.failures = 0
-                    return payload, receipt, monotonic
+                    return payload, sent, received
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
                 if isinstance(exc, Unavailable):
                     raise
@@ -169,26 +224,95 @@ class PublicClient:
                 self.budget.blocked_until = max(
                     self.budget.blocked_until, self.budget.clock() + delay
                 )
-                raise Unavailable("rest_transport_or_json_error", delay) from None
+                # Keep the exception class for diagnostics without logging the
+                # request, proxy URL or response body.
+                raise Unavailable(
+                    f"rest_transport_or_json_error_{type(exc).__name__}", delay
+                ) from None
 
     async def exchange_info(self) -> dict:
         payload, _, _ = await self.get("/fapi/v1/exchangeInfo")
         self.budget.configure(payload)
+        await self.sync_clock()
         return payload
 
+    async def sync_clock(self) -> None:
+        # Prefer a low-latency reading. Never retry HTTP errors or cooldowns.
+        readings = []
+        for _ in range(3):
+            payload, sent, received = await self.get("/fapi/v1/time")
+            readings.append((payload.get("serverTime"), sent, received))
+            if received - sent <= 0.25:
+                break
+        self.clock.synchronize(*min(readings, key=lambda r: r[2] - r[1]))
+
     async def snapshot(self, symbol: str, limit: int, source: str) -> BookView:
-        payload, receipt, monotonic = await self.get(
-            "/fapi/v1/depth",
-            params={"symbol": symbol, "limit": limit},
-            weight=DEPTH_WEIGHTS[limit],
+        # Keep the same place in the snapshot queue during a cooldown. Release
+        # the REST lock between attempts so clock requests can fail fast.
+        async with self.snapshot_lock:
+            while True:
+                try:
+                    payload, _, received = await self.get(
+                        "/fapi/v1/depth",
+                        params={"symbol": symbol, "limit": limit},
+                        weight=DEPTH_WEIGHTS[limit],
+                    )
+                    break
+                except Unavailable as exc:
+                    if exc.reason not in SNAPSHOT_WAIT_REASONS:
+                        raise
+                    # Header-based usage feedback may extend Retry-After.
+                    wait = max(
+                        0.01,
+                        exc.retry_after,
+                        self.budget.blocked_until - self.budget.clock(),
+                    )
+                    LOG.warning(
+                        "%s snapshot waiting %.1fs for REST (%s)",
+                        symbol, wait, exc.reason,
+                    )
+                    await asyncio.sleep(wait)
+        return snapshot_view(
+            payload, self.clock.now_ms(received), received, source, limit
         )
-        return snapshot_view(payload, receipt, monotonic, source, limit)
 
 
 @dataclass
 class StreamState:
     book: LocalBook | None = None
     reason: str = "initializing"
+    updated: asyncio.Event = field(default_factory=asyncio.Event)
+    refresh_after: float = 0.0
+    awaiting_snapshot: bool = False
+    buffer_overflow: bool = False
+    # A full receive queue can drain in several turns. Do not sample a
+    # partially replayed burst before the blocked event has been processed.
+    pending_event: tuple | None = None
+
+
+@dataclass
+class _Refresh:
+    task: asyncio.Task[BookView]
+    events: deque
+
+
+class WebSocketFailure(RuntimeError):
+    """A failed live feed stops the whole run. Never include exchange payloads."""
+
+    def __init__(self, symbol: str, reason: str):
+        super().__init__(f"WebSocket {symbol} failed ({reason})")
+        self.symbol = symbol
+        self.reason = reason
+
+
+def group_symbols(symbols: list[str], target: int) -> list[tuple[str, ...]]:
+    """Balance the subscriptions across a limited number of connections."""
+    count = min(
+        MAX_CONNECTIONS,
+        (len(symbols) + target - 1) // target,
+        max(1, len(symbols) // 50),
+    )
+    return [tuple(symbols[index::count]) for index in range(count)]
 
 
 class Collector:
@@ -200,44 +324,100 @@ class Collector:
         mode: str = "websocket",
         depth: int = 1000,
         max_age: float = 3,
-        fallback_interval: float = 5,
         stream_timeout: float = 10,
         buffer_limit: int = 64,
+        symbols_per_connection: int = DEFAULT_SYMBOLS_PER_CONNECTION,
     ):
         self.client, self.symbols, self.mode = client, symbols, mode
+        self.clock = client.clock
         self.depth, self.max_age = depth, max_age
-        self.fallback_interval, self.stream_timeout = fallback_interval, stream_timeout
+        self.stream_timeout = stream_timeout
         self.buffer_limit = buffer_limit
+        self.groups = group_symbols(symbols, symbols_per_connection)
         self.states = {symbol: StreamState() for symbol in symbols}
-        self.last_fallback: dict[str, float] = {}
+        self.coverage_events: dict[str, str] = {}
         self.tasks: list[asyncio.Task] = []
+        self._combined_failure: WebSocketFailure | None = None
         self.connection_lock = asyncio.Lock()
         self.next_connection = 0.0
+        self.next_refresh = 0.0
 
     def start(self) -> None:
         if self.mode == "websocket":
             self.tasks = [
-                asyncio.create_task(self._stream(symbol), name=f"depth:{symbol}")
-                for symbol in self.symbols
+                asyncio.create_task(
+                    self._stream(group[0])
+                    if len(group) == 1
+                    else self._combined_stream(index, group),
+                    name=f"depth:{self._connection_label(index, group)}",
+                )
+                for index, group in enumerate(self.groups, 1)
             ]
+
+    @staticmethod
+    def _connection_label(index: int, group: tuple[str, ...]) -> str:
+        return group[0] if len(group) == 1 else f"group {index} ({len(group)} symbols)"
+
+    async def _pace_connection(self) -> None:
+        async with self.connection_lock:
+            while time.monotonic() < self.next_connection:
+                await asyncio.sleep(self.next_connection - time.monotonic())
+            self.next_connection = time.monotonic() + CONNECTION_SPACING
+
+    def _open_socket(self, url: str):
+        return self.client.session.ws_connect(
+            url,
+            autoping=True,
+            heartbeat=self.stream_timeout / 2,
+            max_msg_size=1024 * 1024,
+            timeout=aiohttp.ClientWSTimeout(ws_close=3),
+        )
+
+    def _decode_update(self, message) -> tuple[dict, int, float]:
+        if message.type == aiohttp.WSMsgType.ERROR:
+            if isinstance(message.data, asyncio.TimeoutError):
+                raise Unavailable("websocket_heartbeat_timeout")
+            raise Unavailable("websocket_transport_error")
+        if message.type != aiohttp.WSMsgType.TEXT:
+            raise Unavailable("websocket_closed")
+        try:
+            data = json.loads(message.data)
+        except (ValueError, TypeError):
+            raise Unavailable("malformed_websocket_json") from None
+        if not isinstance(data, dict):
+            raise Unavailable("malformed_delta")
+        received = time.monotonic()
+        return data, self.clock.now_ms(received), received
 
     async def _read(
         self, ws, queue: asyncio.Queue, state: StreamState | None = None
     ) -> None:
         try:
             async for message in ws:
-                if message.type != aiohttp.WSMsgType.TEXT:
-                    raise Unavailable("websocket_closed")
+                event = self._decode_update(message)
                 try:
-                    data = json.loads(message.data)
-                except (ValueError, TypeError):
-                    raise Unavailable("malformed_websocket_json") from None
-                if not isinstance(data, dict):
-                    raise Unavailable("malformed_delta")
-                try:
-                    queue.put_nowait((data, utc_ms(), time.monotonic()))
+                    queue.put_nowait(event)
                 except asyncio.QueueFull:
-                    raise Unavailable("websocket_buffer_overflow") from None
+                    if state is not None and state.awaiting_snapshot:
+                        # A fresh snapshot supersedes old pre-snapshot events.
+                        # Retain a bounded tail and verify alignment before use.
+                        if queue.get_nowait() is state.pending_event:
+                            state.pending_event = None
+                        queue.put_nowait(event)
+                        continue
+                    # aiohttp can deliver many already-buffered frames without
+                    # yielding. Give the consumer time to make room, preserving
+                    # the original receipt timestamp and every sequence ID.
+                    if state is not None:
+                        state.pending_event = event
+                    try:
+                        await asyncio.wait_for(
+                            queue.put(event), timeout=min(self.max_age, self.stream_timeout)
+                        )
+                    except asyncio.TimeoutError:
+                        if state is not None:
+                            state.reason = "coverage_rebuilding"
+                        raise Unavailable("websocket_buffer_overflow") from None
             raise Unavailable("websocket_closed")
         except (aiohttp.ClientError, OSError) as exc:
             raise Unavailable("websocket_transport_error") from exc
@@ -246,162 +426,460 @@ class Collector:
             # task can run, even if queued messages have yet to be consumed.
             if state is not None:
                 state.book = None
-                state.reason = "websocket_reader_stopped"
+                state.pending_event = None
+                if state.reason not in {"renewing", "coverage_rebuilding"}:
+                    state.reason = "websocket_reader_stopped"
 
-    async def _next(self, queue: asyncio.Queue, reader: asyncio.Task):
+    async def _next(
+        self, queue: asyncio.Queue, reader: asyncio.Task | None, timeout: float | None
+    ):
+        if reader is None:
+            # The combined socket supervisor cancels its book workers on loss.
+            return await queue.get()
         if reader.done():
             await reader
         if not queue.empty():
             return queue.get_nowait()
-        getter = asyncio.create_task(queue.get())
+        return await self._while_reading(queue.get(), reader, timeout)
+
+    @staticmethod
+    async def _while_reading(operation, reader: asyncio.Task, timeout=None):
+        # A dead socket must also interrupt a pending initialization snapshot.
+        pending = asyncio.create_task(operation)
         try:
             done, _ = await asyncio.wait(
-                {getter, reader},
-                timeout=self.stream_timeout,
+                {pending, reader},
+                timeout=timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if reader in done:
                 await reader  # Fail closed even if the queue still holds old events.
-            if getter not in done:
+                raise Unavailable("websocket_closed")
+            if pending not in done:
                 raise Unavailable("websocket_timeout")
-            return getter.result()
+            return pending.result()
         finally:
-            getter.cancel()
-            await asyncio.gather(getter, return_exceptions=True)
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
 
-    async def _connection(self, symbol: str) -> None:
-        # A process-wide connection pace keeps even repeated failures below 300/5min.
-        async with self.connection_lock:
-            while time.monotonic() < self.next_connection:
-                await asyncio.sleep(self.next_connection - time.monotonic())
-            self.next_connection = time.monotonic() + 1.1
+    def _finish_refresh(
+        self, symbol: str, book: LocalBook, refresh: _Refresh, now: float
+    ) -> LocalBook | None:
+        """Keep the live book on failure. None means the stream is catching up."""
+        try:
+            snapshot = refresh.task.result()
+            if now - snapshot.receipt_monotonic > self.stream_timeout:
+                raise Unavailable("refresh_timeout")
+            if snapshot.update_id > book.last_id:
+                return None
+            candidate = book.refreshed(snapshot, symbol, refresh.events)
+            candidate.view().validate(self.clock.now_ms(now), now, self.max_age)
+        except Unavailable as exc:
+            LOG.warning("%s skipped depth refresh (%s)", symbol, exc.reason)
+            return book
+        LOG.info("%s depth refreshed at update %d", symbol, candidate.last_id)
+        return candidate
+
+    async def _consume_book(
+        self, symbol: str, queue: asyncio.Queue, reader: asyncio.Task | None = None
+    ) -> None:
         state = self.states[symbol]
-        async with self.client.session.ws_connect(
-            WS_URL + symbol.lower() + "@depth@100ms",
-            autoping=True,
-            max_msg_size=1024 * 1024,
-            timeout=aiohttp.ClientWSTimeout(ws_close=3),
-        ) as ws:
+        refresh = None
+        try:
+            # A quiet symbol can wait indefinitely for its first update.
+            # The reader independently checks the socket heartbeat.
+            if state.reason != "coverage_rebuilding":
+                state.reason = "waiting_for_depth"
+            state.buffer_overflow = False
+            state.awaiting_snapshot = True
+            try:
+                first_event = await self._next(queue, reader, None)
+                if state.reason != "coverage_rebuilding":
+                    state.reason = "snapshot_pending"
+                request = self.client.snapshot(symbol, self.depth, "rest_initialization")
+                if reader is None:
+                    snapshot = await request
+                else:
+                    snapshot = await self._while_reading(request, reader)
+            finally:
+                state.awaiting_snapshot = False
+            if state.reason != "coverage_rebuilding":
+                state.reason = "synchronizing"
+            book = LocalBook(snapshot, self.depth)
+            event = first_event
+            while True:
+                if reader is not None and reader.done():
+                    await reader
+                now = time.monotonic()
+                if state.buffer_overflow:
+                    raise Unavailable("websocket_buffer_overflow")
+                changed = book.apply(event[0], symbol, event[1], event[2])
+                if event is state.pending_event:
+                    state.pending_event = None
+                if refresh is not None and changed:
+                    refresh.events.append(event)
+                if not queue.empty():
+                    # Replay all buffered deltas in sequence before publishing.
+                    # Earlier buffered events can legitimately be old after
+                    # REST initialization or a scheduling delay; freshness is
+                    # enforced on the final view when it is sampled.
+                    event = queue.get_nowait()
+                    continue
+                if book.synchronized and state.pending_event is None:
+                    if refresh is not None and refresh.task.done():
+                        updated = self._finish_refresh(symbol, book, refresh, now)
+                        if updated is not None:
+                            book, refresh = updated, None
+                    if (
+                        refresh is None
+                        and now >= state.refresh_after
+                        and now >= self.next_refresh
+                        and book.needs_refresh()
+                    ):
+                        state.refresh_after = now + REFRESH_COOLDOWN
+                        self.next_refresh = now + REFRESH_SPACING
+                        # Include the trigger in case the snapshot ends at
+                        # its update ID. Only retain events during a refresh.
+                        refresh = _Refresh(
+                            asyncio.create_task(
+                                self.client.snapshot(symbol, self.depth, "rest_refresh")
+                            ),
+                            deque([event], maxlen=self.buffer_limit),
+                        )
+                    # apply() already validates changed levels, sequence and
+                    # coverage. Sorting and revalidating the entire book on
+                    # each 100 ms update starves the other symbol readers.
+                    if state.reason == "coverage_rebuilding":
+                        self.coverage_events.pop(symbol, None)
+                        LOG.info("%s order book rebuilt and synchronized", symbol)
+                    state.book, state.reason = book, "ok"
+                    state.updated.set()
+                event = await self._next(queue, reader, None)
+        finally:
+            state.book = None
+            if refresh is not None:
+                refresh.task.cancel()
+                await asyncio.gather(refresh.task, return_exceptions=True)
+
+    def _mark_rebuilding(self, symbol: str, reason: str) -> str:
+        state = self.states[symbol]
+        state.book, state.reason = None, "coverage_rebuilding"
+        state.updated.set()
+        self.coverage_events[symbol] = reason
+        LOG.warning("%s rebuilding order book (%s)", symbol, reason)
+        return state.reason
+
+    async def _connection(self, symbol: str) -> str:
+        await self._pace_connection()
+        state = self.states[symbol]
+        async with self._open_socket(WS_URL + symbol.lower() + "@depth@100ms") as ws:
             queue = asyncio.Queue(maxsize=self.buffer_limit)
             reader = asyncio.create_task(self._read(ws, queue, state))
             try:
-                # Start buffering before requesting the REST snapshot.
-                first_event = await self._next(queue, reader)
-                snapshot = await self.client.snapshot(
-                    symbol, self.depth, "rest_initialization"
+                await asyncio.wait_for(
+                    self._consume_book(symbol, queue, reader), timeout=SOCKET_LIFETIME
                 )
-                book = LocalBook(snapshot, self.depth)
-                event = first_event
-                started = time.monotonic()
-                while True:
-                    if reader.done():
-                        await reader
-                    if time.monotonic() - started > 23 * 3600:
-                        raise Unavailable("scheduled_reconnect")
-                    book.apply(event[0], symbol, event[1], event[2])
-                    if not queue.empty():
-                        # Replay all buffered deltas in sequence before publishing.
-                        # Earlier buffered events can legitimately be old after
-                        # REST initialization or a scheduling delay; freshness is
-                        # enforced on the final view when it is sampled.
-                        event = queue.get_nowait()
-                        continue
-                    if book.synchronized:
-                        # apply() already validates changed levels, sequence and
-                        # coverage. Sorting and revalidating the entire book on
-                        # each 100 ms update starves the other symbol readers.
-                        state.book, state.reason = book, "ok"
-                    event = await self._next(queue, reader)
+                raise Unavailable("websocket_closed")
+            except asyncio.TimeoutError:
+                state.reason = "renewing"
+                return state.reason
+            except Unavailable as exc:
+                if exc.reason not in REBUILD_ERRORS:
+                    raise
+                return self._mark_rebuilding(symbol, exc.reason)
             finally:
-                state.book = None
                 reader.cancel()
                 await asyncio.gather(reader, return_exceptions=True)
 
     async def _stream(self, symbol: str) -> None:
-        failures = 0
+        rebuilds = deque(maxlen=MAX_REBUILDS_PER_MINUTE)
+        try:
+            while True:
+                reason = await asyncio.wait_for(
+                    self._connection(symbol), timeout=24 * 3600
+                )
+                if reason == "renewing":
+                    continue
+                if reason != "coverage_rebuilding":
+                    raise Unavailable("websocket_closed")
+                await self._pace_rebuild(symbol, rebuilds)
+        except Unavailable as exc:
+            raise WebSocketFailure(symbol, exc.reason) from exc
+        except aiohttp.WSServerHandshakeError as exc:
+            raise WebSocketFailure(symbol, f"handshake_http_{exc.status}") from exc
+        except asyncio.TimeoutError as exc:
+            raise WebSocketFailure(symbol, "websocket_timeout") from exc
+        except Exception as exc:
+            raise WebSocketFailure(symbol, type(exc).__name__) from exc
+
+    async def _pace_rebuild(self, symbol: str, rebuilds: deque) -> None:
+        if len(rebuilds) == MAX_REBUILDS_PER_MINUTE:
+            delay = rebuilds[0] + 60 - time.monotonic()
+            if delay > 0:
+                LOG.warning("%s delaying book rebuild by %.1fs", symbol, delay)
+                await asyncio.sleep(delay)
+        rebuilds.append(time.monotonic())
+
+    async def _read_combined(
+        self, ws, label: str, streams: dict[str, str], queues: dict[str, asyncio.Queue]
+    ) -> None:
+        frames = 0
+        try:
+            async for message in ws:
+                envelope, receipt_ms, received = self._decode_update(message)
+                stream, data = envelope.get("stream"), envelope.get("data")
+                if not isinstance(stream, str) or not isinstance(data, dict):
+                    raise Unavailable("malformed_combined_message")
+                symbol = streams.get(stream)
+                if symbol is None or data.get("s") != symbol:
+                    raise Unavailable("wrong_stream")
+                queue = queues[symbol]
+                state = self.states[symbol]
+                if queue.full():
+                    # Keep the newest updates for a fresh snapshot. A book that
+                    # lost an update is invalid until that snapshot is aligned.
+                    queue.get_nowait()
+                    if not state.awaiting_snapshot and not state.buffer_overflow:
+                        state.buffer_overflow = True
+                        self._mark_rebuilding(symbol, "websocket_buffer_overflow")
+                queue.put_nowait((data, receipt_ms, received))
+                frames += 1
+                if frames == 32:
+                    # aiohttp may already have many frames buffered. Let the
+                    # book workers run before draining another batch.
+                    frames = 0
+                    await asyncio.sleep(0)
+            raise Unavailable("websocket_closed")
+        except (Unavailable, aiohttp.ClientError, OSError) as exc:
+            reason = (
+                exc.reason if isinstance(exc, Unavailable) else "websocket_transport_error"
+            )
+            self._combined_failure = WebSocketFailure(label, reason)
+            raise self._combined_failure from exc
+
+    async def _combined_book(self, symbol: str, queue: asyncio.Queue) -> None:
+        rebuilds = deque(maxlen=MAX_REBUILDS_PER_MINUTE)
         while True:
-            self.states[symbol].book = None
-            started = time.monotonic()
             try:
-                await asyncio.wait_for(self._connection(symbol), timeout=24 * 3600)
-            except (
-                Unavailable,
-                aiohttp.ClientError,
-                OSError,
-                asyncio.TimeoutError,
-            ) as exc:
-                reason = (
-                    exc.reason
-                    if isinstance(exc, Unavailable)
-                    else "websocket_transport_error"
-                )
-                self.states[symbol] = StreamState(reason=reason)
-                failures = (
-                    1 if time.monotonic() - started > 60 else min(failures + 1, 6)
-                )
-                server_wait = (
-                    retry_after(exc.headers or {}, 120 if exc.status == 418 else 2)
-                    if isinstance(exc, aiohttp.WSServerHandshakeError)
-                    else 0
-                )
-                if isinstance(exc, aiohttp.WSServerHandshakeError) and exc.status in {
-                    418,
-                    429,
-                }:
-                    # Retry-After applies to the IP, not only this symbol's task.
-                    self.next_connection = max(
-                        self.next_connection, time.monotonic() + server_wait
+                await self._consume_book(symbol, queue)
+                raise Unavailable("worker_stopped")
+            except Unavailable as exc:
+                if exc.reason not in REBUILD_ERRORS:
+                    self._combined_failure = WebSocketFailure(symbol, exc.reason)
+                    raise self._combined_failure from exc
+                if self.coverage_events.get(symbol) != exc.reason:
+                    self._mark_rebuilding(symbol, exc.reason)
+            await self._pace_rebuild(symbol, rebuilds)
+
+    async def _combined_stream(self, index: int, group: tuple[str, ...]) -> None:
+        label = self._connection_label(index, group)
+        streams = {symbol.lower() + "@depth@100ms": symbol for symbol in group}
+        url = COMBINED_WS_URL + "/".join(streams)
+        try:
+            while True:
+                await self._pace_connection()
+                async with self._open_socket(url) as ws:
+                    queues = {
+                        symbol: asyncio.Queue(maxsize=self.buffer_limit)
+                        for symbol in group
+                    }
+                    reader = asyncio.create_task(
+                        self._read_combined(ws, label, streams, queues)
                     )
-                    self.client.budget.blocked_until = max(
-                        self.client.budget.blocked_until,
-                        self.client.budget.clock() + server_wait,
-                    )
-                delay = max(
-                    getattr(exc, "retry_after", 0), server_wait, min(60, 2**failures)
-                )
-                LOG.warning(
-                    "%s websocket unavailable: %s; reconnect in %.1fs",
-                    symbol,
-                    reason,
-                    delay,
-                )
-                await asyncio.sleep(delay + random.uniform(0, 0.5))
+                    books = [
+                        asyncio.create_task(
+                            self._combined_book(symbol, queues[symbol]),
+                            name=f"book:{symbol}",
+                        )
+                        for symbol in group
+                    ]
+                    tasks = [reader, *books]
+                    try:
+                        done, _ = await asyncio.wait(
+                            tasks,
+                            timeout=SOCKET_LIFETIME,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if done:
+                            # Report the connection error if the reader and
+                            # book workers all ended together.
+                            if reader in done:
+                                await reader
+                            for symbol, worker in zip(group, books):
+                                if worker in done:
+                                    worker.result()
+                                    raise WebSocketFailure(symbol, "worker_stopped")
+                        else:
+                            LOG.info("Renewing WebSocket %s", label)
+                            for symbol in group:
+                                self.states[symbol].reason = "renewing"
+                                self.coverage_events.pop(symbol, None)
+                    finally:
+                        for symbol in group:
+                            self.states[symbol].book = None
+                        for task in tasks:
+                            task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+        except Unavailable as exc:
+            raise WebSocketFailure(label, exc.reason) from exc
+        except aiohttp.WSServerHandshakeError as exc:
+            raise WebSocketFailure(label, f"handshake_http_{exc.status}") from exc
+        except asyncio.TimeoutError as exc:
+            raise WebSocketFailure(label, "websocket_timeout") from exc
+        except WebSocketFailure:
+            raise
+        except Exception as exc:
+            raise WebSocketFailure(label, type(exc).__name__) from exc
 
     async def warmup(self, seconds: float) -> None:
-        deadline = time.monotonic() + seconds
-        while self.mode == "websocket" and time.monotonic() < deadline:
+        if self.mode != "websocket" or not self.symbols:
+            return
+        # A paced connection still waiting for its turn has not failed.
+        stagger = max(0, len(self.groups) - 1) * CONNECTION_SPACING
+        LOG.info(
+            "Starting %d WebSockets for %d symbols. Connection pacing takes about %.0fs. "
+            "Allowing another %gs for synchronization before the first sample.",
+            len(self.groups),
+            len(self.symbols),
+            stagger,
+            seconds,
+        )
+        await self._wait_for_books(seconds + stagger)
+
+    async def _wait_for_books(self, seconds: float) -> None:
+        started = time.monotonic()
+        deadline = started + seconds
+        next_report = started + 15
+        while True:
             self.check_tasks()
-            if all(s.book is not None for s in self.states.values()):
+            now = time.monotonic()
+            remaining = deadline - now
+            # Only require the connection to open by the warmup deadline.
+            # Books that are still aligning or rebuilding can finish later.
+            for missing, state in self.states.items():
+                if state.book is not None:
+                    continue
+                if (
+                    remaining <= 0
+                    and (
+                        state.awaiting_snapshot
+                        or state.reason in {
+                            "synchronizing",
+                            "coverage_rebuilding",
+                            "waiting_for_depth",
+                            "snapshot_pending",
+                            "renewing",
+                        }
+                    )
+                ):
+                    continue
+                break
+            else:
                 return
-            await asyncio.sleep(0.05)
+            if remaining <= 0:
+                raise WebSocketFailure(missing, "synchronization_timeout")
+            if now >= next_report:
+                LOG.info(
+                    "Order books ready %d/%d after %.0fs. Next pending market is %s.",
+                    sum(state.book is not None for state in self.states.values()),
+                    len(self.states),
+                    now - started,
+                    missing,
+                )
+                next_report = now + 15
+            await asyncio.sleep(min(0.05, remaining))
 
     def check_tasks(self) -> None:
-        for task in self.tasks:
-            if task.done() and not task.cancelled():
-                task.result()  # Unexpected programming errors must stop the collector.
-                raise RuntimeError("Websocket worker stopped unexpectedly")
+        if self._combined_failure is not None:
+            raise self._combined_failure
+        for index, (group, task) in enumerate(zip(self.groups, self.tasks), 1):
+            if task.done():
+                if not task.cancelled():
+                    task.result()
+                raise WebSocketFailure(
+                    self._connection_label(index, group), "worker_stopped"
+                )
 
-    async def observation(self, symbol: str) -> tuple[BookView | None, str, str | None]:
+    async def wait_interval(self, seconds: float) -> None:
+        """Wake on the first failed worker, even during a long sampling interval."""
+        if not self.tasks:
+            await asyncio.sleep(seconds)
+            return
+        await asyncio.wait(
+            self.tasks, timeout=seconds, return_when=asyncio.FIRST_COMPLETED
+        )
         self.check_tasks()
-        state = self.states[symbol]
-        if self.mode == "websocket" and state.book is not None:
-            view = state.book.view()
+
+    async def _wait_for_update(self, symbol: str, deadline: float) -> bool:
+        # Any failed worker must also interrupt a pending sample on a quiet feed.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        updated = self.states[symbol].updated
+        updated.clear()
+        update = asyncio.create_task(updated.wait())
+        try:
+            await asyncio.wait(
+                [update, *self.tasks],
+                timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            self.check_tasks()
+            return update.done()
+        finally:
+            update.cancel()
+            await asyncio.gather(update, return_exceptions=True)
+
+    async def observation(
+        self, symbol: str, *, fresh_until: float | None = None
+    ) -> tuple[BookView | None, str, str | None]:
+        if self.mode == "rest":
             try:
-                view.validate(utc_ms(), time.monotonic(), self.max_age)
+                snapshot = await self.client.snapshot(symbol, self.depth, "rest")
+                return snapshot, "rest", None
+            except Unavailable as exc:
+                return None, "rest", exc.reason
+        state = self.states[symbol]
+        while True:
+            self.check_tasks()
+            if state.pending_event is not None:
+                if fresh_until is None:
+                    fresh_until = time.monotonic() + self.stream_timeout
+                if not await self._wait_for_update(symbol, fresh_until):
+                    return None, "websocket", "buffer_draining"
+                continue
+            if state.book is None and state.reason == "coverage_rebuilding":
+                return None, "websocket", state.reason
+            if state.book is None and state.reason == "waiting_for_depth":
+                return None, "websocket", "waiting_for_depth"
+            if state.book is None and (
+                state.awaiting_snapshot or state.reason in {"synchronizing", "renewing"}
+            ):
+                return None, "websocket", "snapshot_pending"
+            if state.book is None:
+                reason = state.reason if state.reason != "ok" else "missing_book"
+                raise WebSocketFailure(symbol, reason)
+            try:
+                view = state.book.view()
+                now = time.monotonic()
+                view.validate(self.clock.now_ms(now), now, self.max_age)
                 return view, "websocket", None
             except Unavailable as exc:
-                state.reason = exc.reason
-        source = "rest" if self.mode == "rest" else "rest_fallback"
-        if self.mode == "websocket":
-            now = time.monotonic()
-            if now - self.last_fallback.get(symbol, -math.inf) < self.fallback_interval:
-                return None, "websocket", state.reason + ":fallback_throttled"
-            self.last_fallback[symbol] = now
-        try:
-            view = await self.client.snapshot(symbol, self.depth, source)
-            return view, source, None
-        except Unavailable as exc:
-            return None, source, exc.reason
+                if exc.reason != "stale_book":
+                    raise WebSocketFailure(symbol, exc.reason) from exc
+
+            # A delayed feed is a failure. A timely update that has since aged
+            # out on a quiet socket is safe to skip, but never safe to measure.
+            if view.event_ms is not None and (
+                view.receipt_ms - view.event_ms > self.max_age * 1000
+            ):
+                raise WebSocketFailure(symbol, "stale_book")
+            if fresh_until is None:
+                fresh_until = time.monotonic() + self.stream_timeout
+            if not await self._wait_for_update(symbol, fresh_until):
+                self.check_tasks()
+                LOG.warning("%s has no fresh depth update. Sample unavailable.", symbol)
+                return None, "websocket", "quiet_market"
 
     async def close(self) -> None:
         for task in self.tasks:

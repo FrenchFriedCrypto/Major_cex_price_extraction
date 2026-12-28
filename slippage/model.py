@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
 from functools import cached_property
 from math import lcm
 
-PRECISION = 80
+# Exchange rules are exact. Each accepted quantity spans at most 25 integer
+# and 24 fractional places. The common step combines at most two lot filters.
+QUANTITY_DIGITS = 25 + 24
 ZERO = Decimal(0)
 
 
@@ -105,13 +107,14 @@ class MarketRules:
             if not steps:
                 raise Unavailable("missing_quantity_increment")
             with localcontext() as ctx:
-                ctx.prec = PRECISION
-                ctx.rounding = ROUND_HALF_EVEN
+                ctx.prec = 2 * QUANTITY_DIGITS
                 scale = Decimal(10) ** max(-s.as_tuple().exponent for s in steps)
                 step = Decimal(lcm(*(int(s * scale) for s in steps))) / scale
             minimum = max(decimal(f["minQty"]) for f in lots)
-            maximums = [decimal(f["maxQty"]) for f in lots if decimal(f["maxQty"]) > 0]
-            maximum = min(maximums)
+            # Keep published caps as metadata only. A theoretical size does
+            # not require a positive per-order maximum from either lot filter.
+            maximums = (decimal(f.get("maxQty", 0)) for f in lots)
+            maximum = min((q for q in maximums if q > 0), default=ZERO)
             notionals = [ZERO]
             if "MIN_NOTIONAL" in filters:
                 notionals.append(decimal(filters["MIN_NOTIONAL"]["notional"]))
@@ -121,9 +124,7 @@ class MarketRules:
                 if f.get("applyMinToMarket", True):
                     notionals.append(decimal(f["minNotional"]))
                 if f.get("applyMaxToMarket", True):
-                    maximum_notional = decimal(f["maxNotional"])
-            if maximum < minimum:
-                raise Unavailable("malformed_market_metadata")
+                    maximum_notional = decimal(f.get("maxNotional", 0))
             return cls(
                 symbol,
                 item["baseAsset"],
