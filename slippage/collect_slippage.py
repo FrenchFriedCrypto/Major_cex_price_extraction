@@ -14,7 +14,7 @@ import sqlite3
 import sys
 import time
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import aclosing, closing, contextmanager
 from decimal import Decimal
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -26,7 +26,6 @@ if __package__ in {None, ""}:
 
 import aiohttp
 
-from slippage.calculation import measure
 from slippage.collection import (
     CLOCK_SYNC_INTERVAL,
     DEFAULT_SYMBOLS_PER_CONNECTION,
@@ -34,6 +33,7 @@ from slippage.collection import (
     Collector,
     PublicClient,
     WebSocketFailure,
+    group_symbols,
 )
 from slippage.model import (
     MarketRules,
@@ -43,6 +43,8 @@ from slippage.model import (
     decimal,
 )
 from slippage.schema import DEFAULT_DB
+from slippage.parallel import ParallelCollector
+from slippage.sampling import SampleCycle, sample_markets
 from slippage.storage import MetricsStore
 
 try:
@@ -61,6 +63,7 @@ OPTIMAX = True  # Save slippage only by default. Use --no-optimax for detailed s
 # Prefer the environment variable so the private webhook token stays out of Git.
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "https://discord.com/api/webhooks/1586305771870752829/eIozK874dnCD1euCIfD6VhEI82f9VfQeeYV3FgDTojQOq4xP6npGfHSUDb8l36RW1mnp")
 MAX_SYMBOLS = 1024
+SNAPSHOT_ALERT_GRACE_SECONDS = 10 * 60
 
 
 @contextmanager
@@ -104,6 +107,15 @@ async def send_discord_alert(message: str) -> None:
     if not url.startswith("https://"):
         LOG.warning("Discord alerts require an HTTPS webhook URL")
         return
+    content = f"Slippage collector | {message}"
+    encoded = content.encode("utf-16-le")
+    limit = 2000 * 2
+    if len(encoded) > limit:
+        suffix = "\nMore details in the collector log."
+        cut = limit - len(suffix.encode("utf-16-le"))
+        preview = encoded[:cut].decode("utf-16-le", errors="ignore")
+        full_lines, _, _ = preview.rpartition("\n")
+        content = (full_lines or preview).rstrip() + suffix
     try:
         async with (
             aiohttp.ClientSession(
@@ -113,7 +125,7 @@ async def send_discord_alert(message: str) -> None:
                 url,
                 params={"wait": "true"},
                 json={
-                    "content": f"Slippage collector | {message}"[:2000],
+                    "content": content,
                     "allowed_mentions": {"parse": []},
                 },
                 allow_redirects=False,
@@ -152,21 +164,33 @@ def cycle_issues(unavailable: int | None, inactive: int, retried: bool) -> dict[
     return issues
 
 
-def missing_warning(missing: dict[str, str], streaks: dict[str, int]) -> str | None:
-    """Notify once on the second consecutive miss of each active symbol."""
+def missing_warning(
+    missing: dict[str, str], streaks: dict[str, int], *, startup_grace: bool = False
+) -> str | None:
+    """Notify once after two consecutive misses that warrant an alert."""
     for symbol in streaks.keys() - missing.keys():
         del streaks[symbol]
-    affected = []
+    affected: dict[str, list[str]] = {}
     for symbol, reason in missing.items():
+        if reason == "quiet_market" or (startup_grace and reason == "snapshot_pending"):
+            streaks.pop(symbol, None)
+            continue
         streaks[symbol] = streaks.get(symbol, 0) + 1
         if streaks[symbol] == 2:
-            affected.append(f"{symbol} ({reason})")
+            affected.setdefault(reason, []).append(symbol)
     if affected:
-        count = len(affected)
-        return (
+        count = sum(map(len, affected.values()))
+        heading = (
             f"{count} active market{'s' if count != 1 else ''} missing data "
-            f"for 2 consecutive cycles. {', '.join(affected)}"
+            "for 2 consecutive cycles."
         )
+        # Large startup lists go last so ongoing market problems are visible.
+        reasons = sorted(affected, key=lambda reason: (reason == "snapshot_pending", reason))
+        sections = [
+            "\n".join([reason.replace("_", " ").capitalize(), *affected[reason]])
+            for reason in reasons
+        ]
+        return "\n\n".join([heading, *sections])
     return None
 
 
@@ -291,7 +315,12 @@ def parse_args(argv=None):
         default=120.0,
         help="seconds between measurement cycles (default: %(default)g)",
     )
-    parser.add_argument("--max-book-age", type=positive_seconds, default=3.0)
+    parser.add_argument(
+        "--max-book-age",
+        type=positive_seconds,
+        default=3.0,
+        help="seconds for book freshness and maximum WebSocket arrival delay (default: %(default)g)",
+    )
     parser.add_argument("--depth", type=int, choices=list(DEPTH_WEIGHTS), default=1000)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     parser.add_argument(
@@ -301,6 +330,13 @@ def parse_args(argv=None):
         help="save only slippage (bps) and outcome per time, market, side and size",
     )
     parser.add_argument("--mode", choices=["websocket", "rest"], default="websocket")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        choices=(1, 2, 3),
+        default=3,
+        help="maximum WebSocket worker processes (default: %(default)s)",
+    )
     parser.add_argument(
         "--symbols-per-connection",
         type=int,
@@ -379,89 +415,31 @@ def parse_args(argv=None):
 
 
 async def collect_cycle(
-    collector: Collector,
+    collector: Collector | ParallelCollector,
     rules: list[MarketRules | UnavailableMarket],
     args,
     store: MetricsStore,
     *,
     missing: dict[str, str] | None = None,
 ) -> Counter:
-    cycle, started = str(uuid4()), collector.clock.now_ms()
+    cycle = SampleCycle(
+        str(uuid4()), collector.clock.now_ms(),
+        time.monotonic() + min(args.interval, args.timeout),
+    )
+    samples = (
+        collector.samples(rules, args, cycle, optimax=store.optimax)
+        if isinstance(collector, ParallelCollector)
+        else sample_markets(collector, rules, args, cycle, optimax=store.optimax)
+    )
     counts = Counter()
-    # All quiet markets share one wait budget so they cannot each delay the
-    # cycle by a full timeout. Readers continue updating every book meanwhile.
-    fresh_until = time.monotonic() + min(args.interval, args.timeout)
-    # Append each symbol's complete immutable observation before awaiting the next.
-    # Cancellation during another fetch still leaves completed measurements to flush.
-    for market in rules:
-        if isinstance(market, UnavailableMarket):
-            book, source, reason = None, "exchange_info", market.reason
-        else:
-            book, source, reason = await collector.observation(
-                market.symbol, fresh_until=fresh_until
-            )
-        monotonic = time.monotonic()
-        sample = collector.clock.now_ms(monotonic)
-        # Validation can take the last milliseconds of a book's allowed age.
-        # A view that just aged out follows the same rule as any quiet market.
-        if (
-            source == "websocket"
-            and book is not None
-            and book.age_ms(sample, monotonic) > args.max_book_age * 1000
-        ):
-            book, reason = None, "quiet_market"
-            LOG.warning(
-                "%s book aged out before sampling. Sample unavailable.", market.symbol
-            )
-        rows = [
-            measure(
-                market,
-                size,
-                side,
-                book,
-                cycle_id=cycle,
-                cycle_started_ms=started,
-                sample_ms=sample,
-                now_monotonic=monotonic,
-                max_age=args.max_book_age,
-                rate=args.quote_to_usd_rate,
-                method=args.conversion_method,
-                fee_bps=args.taker_fee_bps,
-                source=source,
-                reason=reason,
-                optimax=store.optimax,
-            )
-            for side in args.sides
-            for size in args.sizes
-        ]
-        if (
-            args.mode == "websocket"
-            and isinstance(market, MarketRules)
-            and rows[0]["status"] == "unavailable"
-        ):
-            if reason not in {
-                "quiet_market",
-                "coverage_rebuilding",
-                "buffer_draining",
-                "snapshot_pending",
-                "waiting_for_depth",
-            }:
-                raise WebSocketFailure(
-                    market.symbol, rows[0].get("reason") or "invalid_book"
-                )
-            if missing is not None:
-                missing[market.symbol] = collector.coverage_events.get(market.symbol, reason)
-        if not store.optimax:
-            calculated = collector.clock.now_ms()
-            for row in rows:
-                row["calculation_time_ms"] = calculated
-        counts.update(row["status"] for row in rows)
-        if len(store.pending) + len(rows) > store.max_pending:
-            await store.flush()
-        store.add(rows)
-        # observation() can return immediately for every healthy WebSocket.
-        # Explicitly give readers time to advance between symbol calculations.
-        await asyncio.sleep(0)
+    async with aclosing(samples):
+        async for symbol, rows, reason in samples:
+            if missing is not None and reason is not None:
+                missing[symbol] = reason
+            counts.update(row["status"] for row in rows)
+            if len(store.pending) + len(rows) > store.max_pending:
+                await store.flush()
+            store.add(rows)
     await store.flush()
     return counts
 
@@ -508,19 +486,23 @@ async def _collect(args) -> int:
             next_clock_sync = time.monotonic() + CLOCK_SYNC_INTERVAL
             clock_warning = None
             rules = resolve_markets(info, args)
-            active_symbols = [
-                market.symbol for market in rules if isinstance(market, MarketRules)
-            ]
-            collector = Collector(
-                client,
-                active_symbols,
-                mode=args.mode,
-                depth=args.depth,
-                max_age=args.max_book_age,
-                stream_timeout=args.timeout,
-                symbols_per_connection=args.symbols_per_connection,
-            )
+            active_markets = [market for market in rules if isinstance(market, MarketRules)]
+            active_symbols = [market.symbol for market in active_markets]
+            groups = group_symbols(active_symbols, args.symbols_per_connection)
+            if args.mode == "websocket" and min(args.workers, len(groups)) > 1:
+                collector = ParallelCollector(client, active_markets, groups, args)
+            else:
+                collector = Collector(
+                    client,
+                    active_symbols,
+                    mode=args.mode,
+                    depth=args.depth,
+                    max_age=args.max_book_age,
+                    stream_timeout=args.timeout,
+                    symbols_per_connection=args.symbols_per_connection,
+                )
             try:
+                snapshot_alert_at = time.monotonic() + SNAPSHOT_ALERT_GRACE_SECONDS
                 collector.start()
                 await collector.warmup(args.warmup)
                 LOG.info(
@@ -574,12 +556,15 @@ async def _collect(args) -> int:
                     if clock_warning:
                         issues["clock"] = clock_warning
                     new = [v for k, v in issues.items() if k not in previous_issues]
-                    warning = missing_warning(missing, streaks)
+                    warning = missing_warning(
+                        missing, streaks, startup_grace=started < snapshot_alert_at
+                    )
                     if warning:
+                        LOG.warning("Cycle %d. %s", samples, warning)
                         new.append(warning)
                     if new:
                         await send_discord_alert(
-                            f"Cycle {samples} ({args.mode}) warning. " + ". ".join(new)
+                            f"Cycle {samples} ({args.mode}) warning\n" + "\n\n".join(new)
                         )
                     previous_issues = set(issues)
                     if target is None or samples < target:

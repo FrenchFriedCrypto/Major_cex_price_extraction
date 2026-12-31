@@ -45,8 +45,9 @@ python slippage/collect_slippage.py --symbols BTCUSDT --quote-to-usd-rate 0.999 
 `--notionals` and `--quantities` are mutually exclusive. Use space-separated
 decimal values without thousands separators. By default, the collector measures
 both sides every two minutes at notionals of 1000, 5000, 10000, 25000, 50000 and
-100000. The default depth is 1000 levels per side and the maximum book age is
-3 seconds. The request timeout and WebSocket warmup each default to 10 seconds.
+100000. The default depth is 1000 levels per side and the book freshness
+threshold is 3 seconds. The request timeout and WebSocket warmup each default
+to 10 seconds.
 `--once` waits for synchronization before sampling in WebSocket mode.
 `--samples N` stops after N cycles. At most 1024 distinct
 symbols and 64 distinct sizes are accepted. Duplicate symbols/sizes are collapsed.
@@ -67,6 +68,15 @@ The collector balances active symbols across up to 16 combined WebSockets.
 a default of 75. A universe of 776 symbols uses 11 sockets at the default.
 Each socket has its own heartbeat. Each symbol has its own book, snapshot,
 sequence checks and freshness checks.
+
+WebSocket runs use up to three worker processes by default. Eleven sockets
+split 4, 4 and 3. A worker applies its own depth updates and calculates
+slippage in memory. The main process receives the scalar results, writes
+the cycle to one SQLite database and handles all REST requests. The workers
+share the same clock reference, snapshot queue, request budget and
+connection pacing. Use `--workers 1` to run everything in the main
+process or `--workers 2` to use two workers. A run with only one socket or
+explicit REST mode runs in the main process.
 
 Startup allows `--warmup` plus 1.1 seconds per additional connection for
 pacing. Sampling then begins for ready symbols. A quiet symbol stays
@@ -100,10 +110,19 @@ cycles. Logs never contain raw market-data messages.
 ## WebSocket shutdown and Discord alerts
 
 In the default WebSocket mode, the collector rebuilds individual books after
-coverage loss, buffer overflow or snapshot alignment gaps. Disconnects, missed
-heartbeats, broken live update sequences and malformed data still trigger
-shutdown. The collector also stops if
-the latest update at sampling time was already stale when it arrived.
+coverage loss, buffer overflow or snapshot alignment gaps. If a combined
+socket closes unexpectedly with a retryable code or without a close code,
+the collector logs the code and reconnects that group after two seconds.
+Connection errors such as socket resets get the same recovery after a
+five-second delay. The log records the exception type and available numeric
+socket error codes.
+Only one reconnect is allowed per group within five minutes. Its books stay
+unavailable until they synchronize with fresh snapshots. Other groups keep
+collecting during the reconnect.
+
+Missed heartbeats, TLS or protocol errors, broken live update sequences,
+malformed data, and another disconnect within the reconnect window trigger shutdown.
+A failed reconnect or lost worker also stops the run.
 The collector cancels the other streams, attempts to flush completed
 measurements, closes SQLite and exits with code 1. The final cycle may
 contain only the completed symbols.
@@ -159,11 +178,16 @@ python slippage/collect_slippage.py --optimax --symbols BTCUSDT ETHUSDT
 The variable is beside `OPTIMAX` in `collect_slippage.py`. An empty value
 disables alerts. Keep the URL private. The collector sends a channel message
 for fatal errors, including the symbol and reason for WebSocket failures.
-On WebSockets, a symbol missing two consecutive samples triggers one warning
-with its name and reason. A successful observation rearms that symbol.
-The log keeps individual rebuilds and quiet-market skips. A successful
-refresh, a recovered rebuild or a single missed cycle produces no Discord
-warning. All unavailable measurements are still recorded, including in OPTIMAX.
+On WebSockets, two consecutive missed samples trigger one warning. The
+warning groups symbols by reason and lists one symbol per line. The collector
+log keeps the full list when a Discord alert reaches the message length limit.
+Pending snapshots only count toward Discord alerts after 10 minutes of
+WebSocket startup. After that, two consecutive misses with
+`snapshot_pending` can trigger an alert. Sampling continues during startup.
+A successful observation resets that symbol's streak.
+Sampling a quiet market from its last synchronized book is logged locally.
+A successful refresh, a recovered rebuild or a single missed cycle produces
+no Discord warning.
 The collector also warns about unavailable configured markets, REST observations
 and database lock retries. These warnings rearm after a cycle clears the issue.
 Normal completion, Ctrl+C, SIGTERM, invalid sizes and insufficient depth
@@ -309,13 +333,12 @@ per message. If a symbol on a combined socket falls behind, its book is
 invalidated and rebuilt from a fresh snapshot. The reader continues routing
 other symbols' updates while it rebuilds. On a dedicated socket, the reader
 first waits for room for up to the smaller of `--max-book-age` and `--timeout`.
-All sockets renew after 23 hours. A genuine connection failure or missed
-heartbeat still stops the run. Server pings receive automatic pongs.
+All sockets renew after 23 hours. Server pings receive automatic pongs.
 
 REST-only mode fetches a new snapshot each cycle. Failed observations receive
 an explicit unavailable status. Prior successes are never carried forward.
 
-REST requests serialize through one process-wide budget with rolling windows
+REST requests from all workers serialize through the main process's budget with rolling windows
 and pacing at 90% of exchangeInfo's REQUEST_WEIGHT limits (initially 2160/minute).
 Depth weights are 2 for 5/10/20/50 levels, 5 for 100, 10 for 500, and 20 for 1000.
 Used-weight headers account for observed IP usage by other clients; at the
@@ -456,18 +479,28 @@ uses receipt age only and is stored as NULL.
 A connected market can wait indefinitely for its first depth update or for
 the updates needed to align its snapshot. The collector uses
 [WebSocket heartbeats](https://docs.aiohttp.org/en/stable/client_reference.html#aiohttp.ClientSession.ws_connect)
-to check idle connections. A missed pong can cause `websocket_heartbeat_timeout`.
+to ping a connection after about 40 seconds of inactivity and allow 20 seconds
+for the pong. A missed pong can cause `websocket_heartbeat_timeout`.
+The heartbeat runs independently of the `--timeout` setting for REST requests
+and sample waits.
 
-A pong never refreshes a book's timestamp. If a timely update ages past
+A pong leaves the book's timestamp alone. If a timely update ages past
 `--max-book-age` (3 seconds by default), the collector waits for a fresh,
 sequence-checked update on the same stream. Quiet markets share one deadline
 per cycle, measured from the start of the cycle and capped at the smaller of
-`--timeout` and `--interval`. If a market stays quiet, its samples are
-`unavailable` with NULL slippage. Detailed mode records `quiet_market`.
-Other markets continue and the quiet market remains eligible next cycle.
-If the last update was already stale when received, the collector stops with
-`stale_book`. Frequent warnings across active symbols can indicate network
-delay, host clock error or an overloaded collector.
+`--timeout` and `--interval`. When that window ends, the collector simulates
+slippage from the last book if the connection is healthy, the book is still
+synchronized and received updates have been applied. The detailed sample
+keeps the original event time, receipt time and update ID and reports the
+book's actual age. OPTIMAX saves the slippage result alongside the sample time.
+Markets waiting for synchronization, rebuilding or draining a backlog stay
+unavailable.
+If the latest depth update was already stale when received, the collector
+waits for a timely update within the same deadline. If none arrives, only that
+market's sample is `unavailable` with reason `stale_book`. Collection resumes
+for the symbol when it receives a timely, sequence-checked update. Frequent
+warnings across active symbols can indicate network delay, host clock error or
+an overloaded collector.
 
 ## SQLite schema and reliability
 

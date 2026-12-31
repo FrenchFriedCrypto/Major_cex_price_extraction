@@ -196,14 +196,21 @@ class BookView:
             return exc.reason
         return None
 
-    def validate(self, now_ms: int, now_monotonic: float, max_age: float) -> int:
+    def validate(
+        self, now_ms: int, now_monotonic: float, max_age: float, *, allow_quiet: bool = False
+    ) -> int:
         if not self.synchronized:
             raise Unavailable("unsynchronized")
         if self._structure_error is not None:
             raise Unavailable(self._structure_error)
-        # Age is deliberately NOT cached: an unchanged view may become stale.
         age = self.age_ms(now_ms, now_monotonic)
-        if age > max_age * 1000:
+        age_limit = max_age * 1000
+        if allow_quiet and self.source == "websocket" and self.event_ms is not None:
+            # The caller has verified a healthy stream. Keep the limit on
+            # exchange-to-collector delay, even when the book has not changed.
+            if self.receipt_ms - self.event_ms > age_limit:
+                raise Unavailable("stale_book")
+        elif age > age_limit:
             raise Unavailable("stale_book")
         return age
 

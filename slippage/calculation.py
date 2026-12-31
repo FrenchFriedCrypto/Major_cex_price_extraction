@@ -166,6 +166,7 @@ def measure(
     source: str = "websocket",
     reason: str | None = None,
     optimax: bool = True,
+    allow_quiet: bool = False,
 ) -> dict:
     if side not in {"buy", "sell"}:
         raise ValueError("unsupported side")
@@ -220,7 +221,7 @@ def measure(
                 book_update_id=book.update_id,
             )
             row["book_age_ms"] = book.age_ms(sample_ms, now_monotonic)
-        book.validate(sample_ms, now_monotonic, max_age)
+        book.validate(sample_ms, now_monotonic, max_age, allow_quiet=allow_quiet)
     except Unavailable as exc:
         if not optimax:
             row["reason"] = exc.reason

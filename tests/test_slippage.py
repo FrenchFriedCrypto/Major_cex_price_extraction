@@ -429,7 +429,7 @@ def test_rest_notionals_and_repeated_interval(tmp_path):
             cli.PublicClient, "snapshot", return_value=replace(BOOK, source="rest")
         ),
         patch("slippage.collection.utc_ms", side_effect=[T, T + 1, T + 10, T + 11]),
-        patch("slippage.collect_slippage.time", monotonic=lambda: 1.005),
+        patch("slippage.sampling.time", monotonic=lambda: 1.005),
     ):
         assert asyncio.run(cli.run(args)) == 0
     with closing(sqlite3.connect(path)) as db:
@@ -591,8 +591,8 @@ def test_only_coverage_loss_reconnects_and_replaces_the_book(reason, bids, disco
         asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("heartbeat_failed", [False, True])
-def test_quiet_synchronized_stream_needs_fresh_depth_or_stops(heartbeat_failed):
+@pytest.mark.parametrize("case", ["quiet", "delayed", "heartbeat_failed"])
+def test_socket_observation_uses_fresh_updates_and_detects_heartbeat_failure(case):
     async def exercise():
         resume = asyncio.Event()
 
@@ -600,7 +600,7 @@ def test_quiet_synchronized_stream_needs_fresh_depth_or_stops(heartbeat_failed):
             event = {
                 "e": "depthUpdate",
                 "s": MARKET.symbol,
-                "E": utc_ms(),
+                "E": utc_ms() - (60_000 if case == "delayed" else 0),
                 "U": BOOK.update_id,
                 "u": BOOK.update_id + 1,
                 "pu": BOOK.update_id - 1,
@@ -609,7 +609,7 @@ def test_quiet_synchronized_stream_needs_fresh_depth_or_stops(heartbeat_failed):
             }
             yield SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps(event))
             await resume.wait()
-            if heartbeat_failed:
+            if case == "heartbeat_failed":
                 yield SimpleNamespace(
                     type=aiohttp.WSMsgType.ERROR, data=asyncio.TimeoutError()
                 )
@@ -629,14 +629,18 @@ def test_quiet_synchronized_stream_needs_fresh_depth_or_stops(heartbeat_failed):
         collector.start()
         try:
             await collector.warmup(1)
-            assert client.session.ws_connect.call_args.kwargs["heartbeat"] == 0.05
+            assert client.session.ws_connect.call_args.kwargs["heartbeat"] == 40
             # No depth changes for longer than the initial synchronization timeout.
             await collector.wait_interval(0.12)
+            if case == "delayed":
+                assert await collector.observation(MARKET.symbol, fresh_until=0) == (
+                    None, "websocket", "stale_book"
+                )
             observation = asyncio.create_task(collector.observation(MARKET.symbol))
             await asyncio.sleep(0)
             assert not observation.done()
             resume.set()
-            if heartbeat_failed:
+            if case == "heartbeat_failed":
                 with pytest.raises(
                     WebSocketFailure, match="websocket_heartbeat_timeout"
                 ):
@@ -764,8 +768,10 @@ def test_cli_retains_failure_when_file_logging_is_unavailable(
 
 
 @pytest.mark.parametrize("flag", ["--optimax", "--no-optimax"])
-@pytest.mark.parametrize("reason", ["quiet_market", "coverage_rebuilding"])
-def test_missing_market_skips_only_its_own_sample(tmp_path, flag, reason):
+@pytest.mark.parametrize("reason", ["quiet_market", "coverage_rebuilding", "stale_book"])
+def test_quiet_books_are_sampled_and_delayed_or_rebuilding_books_are_unavailable(
+    tmp_path, flag, reason
+):
     path = tmp_path / "quiet.sqlite3"
     other = replace(MARKET, symbol="YUSDT")
     warmup = Collector.warmup
@@ -778,13 +784,14 @@ def test_missing_market_skips_only_its_own_sample(tmp_path, flag, reason):
             self.coverage_events[MARKET.symbol] = "coverage_exhausted"
 
     async def connection(self, symbol):
-        age = 60 if symbol == MARKET.symbol else 0
+        age = 60 if symbol == MARKET.symbol and reason == "quiet_market" else 0
         received = utc_ms() - age * 1000
+        delay = 60_000 if symbol == MARKET.symbol and reason == "stale_book" else 10
         book = replace(
             BOOK,
             receipt_monotonic=time.monotonic() - age,
             receipt_ms=received,
-            event_ms=received - 10,
+            event_ms=received - delay,
         )
         self.states[symbol].book = SimpleNamespace(view=lambda: book)
         await asyncio.Event().wait()
@@ -817,25 +824,41 @@ def test_missing_market_skips_only_its_own_sample(tmp_path, flag, reason):
         patch.object(Collector, "warmup", after_warmup),
         patch.object(cli, "send_discord_alert") as alert,
     ):
-        assert asyncio.run(asyncio.wait_for(cli.run(args), timeout=2)) == 2
+        exit_code = 0 if reason == "quiet_market" else 2
+        assert asyncio.run(asyncio.wait_for(cli.run(args), timeout=2)) == exit_code
         snapshot.assert_not_awaited()
-        alert.assert_awaited_once()
-        assert "1 active market missing data" in alert.await_args.args[0]
-        if reason == "coverage_rebuilding":
-            assert f"{MARKET.symbol} (coverage_exhausted)" in alert.await_args.args[0]
+        if reason != "quiet_market":
+            alert.assert_awaited_once()
+            assert "1 active market missing data" in alert.await_args.args[0]
+            heading = "Coverage exhausted" if reason == "coverage_rebuilding" else "Stale book"
+            assert f"{heading}\n{MARKET.symbol}" in alert.await_args.args[0]
+        else:
+            alert.assert_not_awaited()
 
     with closing(sqlite3.connect(path)) as db:
+        expected = (
+            (MARKET.symbol, "unavailable", 4, 0)
+            if reason != "quiet_market"
+            else (MARKET.symbol, "ok", 4, 4)
+        )
         assert db.execute(
             "SELECT symbol, status, count(*), count(slippage_bps) "
             "FROM measurements GROUP BY symbol, status ORDER BY symbol"
         ).fetchall() == [
-            (MARKET.symbol, "unavailable", 4, 0),
+            expected,
             (other.symbol, "ok", 4, 4),
         ]
-        if not args.optimax:
+        if not args.optimax and reason != "quiet_market":
             assert db.execute(
                 "SELECT DISTINCT reason FROM measurements WHERE status='unavailable'"
             ).fetchall() == [(reason,)]
+        elif not args.optimax:
+            age, update_id = db.execute(
+                "SELECT min(book_age_ms), max(book_update_id) FROM measurements "
+                "WHERE symbol=?", (MARKET.symbol,)
+            ).fetchone()
+            assert age >= 60_000
+            assert update_id == BOOK.update_id
 
 
 def test_book_aging_out_between_validation_and_measurement(tmp_path):
@@ -847,13 +870,13 @@ def test_book_aging_out_between_validation_and_measurement(tmp_path):
     try:
         with (
             patch("slippage.collection.utc_ms", return_value=BOOK.event_ms + 3001),
-            patch("slippage.collect_slippage.time", monotonic=lambda: 4.0),
+            patch("slippage.sampling.time", monotonic=lambda: 4.0),
         ):
             counts = asyncio.run(cli.collect_cycle(collector, [MARKET], args, store))
-        assert counts == {"unavailable": 2}
+        assert counts == {"ok": 2}
         assert store.connection.execute(
-            "SELECT DISTINCT reason, slippage_bps FROM measurements"
-        ).fetchall() == [("quiet_market", None)]
+            "SELECT DISTINCT book_age_ms, book_update_id FROM measurements"
+        ).fetchall() == [(3001, BOOK.update_id)]
     finally:
         asyncio.run(store.close())
 
@@ -869,7 +892,7 @@ def test_stop_flushes_completed_symbols_before_alert(tmp_path, flag):
             BOOK,
             receipt_monotonic=time.monotonic(),
             receipt_ms=utc_ms(),
-            event_ms=utc_ms() - (0 if symbol == MARKET.symbol else 60_000),
+            event_ms=utc_ms() + (0 if symbol == MARKET.symbol else 60_000),
         )
         self.states[symbol].book = SimpleNamespace(view=lambda: book)
         try:
@@ -878,7 +901,7 @@ def test_stop_flushes_completed_symbols_before_alert(tmp_path, flag):
             stopped.add(symbol)
 
     async def inspect_alert(message):
-        assert "YUSDT" in message and "stale_book" in message
+        assert "YUSDT" in message and "clock_skew" in message
         assert stopped == {MARKET.symbol, other.symbol}
         with closing(sqlite3.connect(path)) as db:
             assert db.execute("SELECT symbol, status FROM measurements").fetchall() == [
@@ -910,7 +933,7 @@ def test_stop_flushes_completed_symbols_before_alert(tmp_path, flag):
                 "--once",
             ]
         )
-        with pytest.raises(WebSocketFailure, match="stale_book"):
+        with pytest.raises(WebSocketFailure, match="clock_skew"):
             asyncio.run(cli.run(args))
         snapshot.assert_not_awaited()
         alert.assert_awaited_once()
@@ -933,6 +956,12 @@ def test_discord_delivery_and_redaction(monkeypatch, caplog):
         payload = post.call_args.kwargs["json"]
         assert "websocket_timeout" in payload["content"]
         assert payload["allowed_mentions"] == {"parse": []}
+        lines = [f"TOKEN{i}USDT" for i in range(400)]
+        asyncio.run(cli.send_discord_alert("Snapshot pending\n" + "\n".join(lines)))
+        preview = post.call_args.kwargs["json"]["content"]
+        assert len(preview.encode("utf-16-le")) <= 4000
+        assert preview.splitlines()[1:-1] == lines[:len(preview.splitlines()) - 2]
+        assert preview.endswith("More details in the collector log.")
         post.return_value.__aenter__.return_value.status = 429
         asyncio.run(cli.send_discord_alert("rate limit"))
         post.side_effect = OSError(url)

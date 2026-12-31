@@ -82,7 +82,7 @@ def test_full_universe_starts_eleven_sockets_even_when_all_symbols_are_quiet():
 
         def connect(url, **kwargs):
             assert 50 <= len(url.split("?streams=")[1].split("/")) <= 100
-            assert kwargs["heartbeat"] == 5
+            assert kwargs["heartbeat"] == 40
             socket = MagicMock()
             socket.__aenter__.return_value = messages()
             sockets.append(socket)
@@ -115,6 +115,7 @@ def test_full_universe_starts_eleven_sockets_even_when_all_symbols_are_quiet():
     [
         ("coverage", "websocket_closed"),
         ("coverage", "websocket_heartbeat_timeout"),
+        ("coverage", "websocket_protocol_error"),
         ("coverage", "sequence_gap"),
         ("overflow", "websocket_closed"),
     ],
@@ -157,7 +158,9 @@ def test_combined_socket_keeps_books_independent_and_stops_on_failure(
             return replace(INITIAL, update_id=rebuild_id)
 
         client = MagicMock(clock=ExchangeClock())
-        client.session.ws_connect.return_value.__aenter__.return_value = messages()
+        client.session.ws_connect.return_value.__aenter__.return_value = _ClosingSocket(
+            messages(), aiohttp.WSCloseCode.POLICY_VIOLATION
+        )
         client.snapshot = AsyncMock(side_effect=snapshot)
         collector = Collector(client, [MARKET.symbol, other.symbol], depth=4, buffer_limit=3)
         read_next = collector._next
@@ -224,13 +227,18 @@ def test_combined_socket_keeps_books_independent_and_stops_on_failure(
             assert client.session.ws_connect.call_args.args[0].endswith(
                 "/public/stream?streams=xusdt@depth@100ms/yusdt@depth@100ms"
             )
-            assert client.session.ws_connect.call_args.kwargs["heartbeat"] == 5
+            assert client.session.ws_connect.call_args.kwargs["heartbeat"] == 40
 
             if failure == "sequence_gap":
                 push(MARKET.symbol, 110)
             elif failure == "websocket_heartbeat_timeout":
                 incoming.put_nowait(SimpleNamespace(
                     type=aiohttp.WSMsgType.ERROR, data=asyncio.TimeoutError()
+                ))
+            elif failure == "websocket_protocol_error":
+                incoming.put_nowait(SimpleNamespace(
+                    type=aiohttp.WSMsgType.ERROR,
+                    data=aiohttp.WebSocketError(aiohttp.WSCloseCode.PROTOCOL_ERROR, "invalid frame"),
                 ))
             else:
                 incoming.put_nowait(None)
@@ -242,6 +250,165 @@ def test_combined_socket_keeps_books_independent_and_stops_on_failure(
         client.session.ws_connect.assert_called_once()
 
     asyncio.run(asyncio.wait_for(exercise(), 4))
+
+
+class _ClosingSocket:
+    def __init__(self, messages, close_code, error=None):
+        self.messages = messages
+        self.close_code = close_code
+        self.error = error
+
+    def __aiter__(self):
+        return self.messages
+
+    def exception(self):
+        return self.error
+
+
+@pytest.mark.parametrize(
+    "disconnect,reconnect_fails",
+    [("close", False), ("frame", False), ("iterator", False), ("saved", False), ("frame", True)],
+)
+def test_combined_socket_reinitializes_once_after_disconnect(disconnect, reconnect_fails, caplog):
+    def socket_error():
+        error = ConnectionResetError(104, "raw socket error text")
+        error.winerror = 10054
+        return error
+
+    async def exercise():
+        symbols = [MARKET.symbol, "YUSDT"]
+        healthy_symbols = ["ZUSDT", "WUSDT"]
+        first, second = asyncio.Queue(), asyncio.Queue()
+        healthy = asyncio.Queue()
+        snapshot_pending, snapshot_cancelled = asyncio.Event(), asyncio.Event()
+        reconnect_started, reconnect = asyncio.Event(), asyncio.Event()
+        initialized = []
+
+        async def messages(incoming):
+            while (message := await incoming.get()) is not None:
+                if isinstance(message, Exception):
+                    raise message
+                yield message
+
+        def mock_socket(incoming):
+            error = socket_error() if disconnect == "saved" else None
+            return _ClosingSocket(messages(incoming), aiohttp.WSCloseCode.ABNORMAL_CLOSURE, error)
+
+        def interrupt(incoming):
+            message = None
+            if disconnect == "iterator":
+                message = socket_error()
+            elif disconnect == "frame":
+                message = SimpleNamespace(type=aiohttp.WSMsgType.ERROR, data=socket_error())
+            incoming.put_nowait(message)
+
+        def push(incoming, symbol, seq):
+            frame = {
+                "stream": symbol.lower() + "@depth@100ms",
+                "data": dict(delta(seq), s=symbol),
+            }
+            incoming.put_nowait(SimpleNamespace(
+                type=aiohttp.WSMsgType.TEXT, data=json.dumps(frame)
+            ))
+
+        async def snapshot(symbol, limit, source):
+            if symbol in healthy_symbols:
+                return INITIAL
+            initialized.append((symbol, source))
+            if not reconnect.is_set():
+                if symbol == symbols[1]:
+                    snapshot_pending.set()
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        snapshot_cancelled.set()
+                return INITIAL
+            return replace(INITIAL, update_id=200)
+
+        async def open_second():
+            reconnect_started.set()
+            await reconnect.wait()
+            if reconnect_fails:
+                raise socket_error()
+            return mock_socket(second)
+
+        sockets = [MagicMock(), MagicMock()]
+        sockets[0].__aenter__.return_value = mock_socket(first)
+        sockets[1].__aenter__.side_effect = open_second
+        other_socket = MagicMock()
+        other_socket.__aenter__.return_value = _ClosingSocket(messages(healthy), None)
+        affected_sockets = iter(sockets)
+
+        def connect(url, **kwargs):
+            if "zusdt@depth" in url:
+                return other_socket
+            return next(affected_sockets)
+
+        client = MagicMock(clock=ExchangeClock())
+        client.session.ws_connect.side_effect = connect
+        client.snapshot = AsyncMock(side_effect=snapshot)
+        collector = Collector(
+            client, symbols + healthy_symbols,
+            socket_groups={tuple(symbols): 1, tuple(healthy_symbols): 2},
+        )
+        collector.start()
+        try:
+            for symbol in symbols:
+                push(first, symbol, 100)
+            for symbol in healthy_symbols:
+                push(healthy, symbol, 100)
+            await snapshot_pending.wait()
+            await collector.states[MARKET.symbol].updated.wait()
+            healthy_state = collector.states[healthy_symbols[0]]
+            await healthy_state.updated.wait()
+            interrupt(first)
+            await reconnect_started.wait()
+            assert snapshot_cancelled.is_set()
+            assert await collector.observation(MARKET.symbol) == (
+                None, "websocket", "connection_reconnecting"
+            )
+            healthy_state.updated.clear()
+            push(healthy, healthy_symbols[0], 101)
+            await healthy_state.updated.wait()
+            view, source, reason = await collector.observation(healthy_symbols[0])
+            assert view.update_id == 101 and source == "websocket" and reason is None
+
+            detail = "ConnectionResetError, winerror=10054, errno=104"
+            if disconnect != "close":
+                assert f"websocket_transport_error, {detail}" in caplog.text
+                assert "raw socket error text" not in caplog.text
+            if reconnect_fails:
+                reconnect.set()
+                with pytest.raises(WebSocketFailure, match=f"websocket_reconnect_failed, {detail}"):
+                    await collector.wait_interval(10)
+                assert client.session.ws_connect.call_count == 3
+                return
+
+            for symbol in symbols:
+                push(second, symbol, 200)
+            reconnect.set()
+            await collector.warmup(1)
+            for symbol in symbols:
+                view, source, reason = await collector.observation(symbol)
+                assert view.update_id == 200 and source == "websocket" and reason is None
+            assert initialized == [(s, "rest_initialization") for s in symbols * 2]
+            interrupt(second)
+            failure = (
+                "websocket_closed, code 1006" if disconnect == "close"
+                else f"websocket_transport_error, {detail}"
+            )
+            with pytest.raises(WebSocketFailure, match=f"{failure}, reconnect limit reached"):
+                await collector.wait_interval(10)
+            assert client.session.ws_connect.call_count == 3
+        finally:
+            await collector.close()
+
+    with (
+        patch("slippage.collection.CONNECTION_SPACING", 0),
+        patch("slippage.collection.SOCKET_RECONNECT_DELAY", 0),
+        patch("slippage.collection.SOCKET_TRANSPORT_RECONNECT_DELAY", 0),
+    ):
+        asyncio.run(asyncio.wait_for(exercise(), 4))
 
 
 @pytest.mark.parametrize("status", [429, 418, None])
@@ -484,19 +651,48 @@ def test_refresh_on_existing_socket(case):
     asyncio.run(asyncio.wait_for(exercise(), 3))
 
 
-def test_missing_warnings_are_per_symbol_and_rearm_after_recovery():
+def test_missing_warnings_ignore_quiet_markets_and_rearm():
     streaks = {}
     quiet = {"XUSDT": "quiet_market"}
     both = {**quiet, "YUSDT": "coverage_exhausted"}
     assert cli.missing_warning(quiet, streaks) is None
-    warning = cli.missing_warning(both, streaks)
-    assert "XUSDT (quiet_market)" in warning and "YUSDT" not in warning
-    warning = cli.missing_warning(both, streaks)
-    assert "YUSDT (coverage_exhausted)" in warning and "XUSDT" not in warning
     assert cli.missing_warning(both, streaks) is None
+    warning = cli.missing_warning(both, streaks)
+    assert "Coverage exhausted\nYUSDT" in warning and "XUSDT" not in warning
+    assert cli.missing_warning(both, streaks) is None
+    assert cli.missing_warning({**quiet, "YUSDT": "quiet_market"}, streaks) is None
+    assert cli.missing_warning(both, streaks) is None
+    assert "1 active market" in cli.missing_warning(both, streaks)
     assert cli.missing_warning({}, streaks) is None
-    assert cli.missing_warning(both, streaks) is None
-    assert "2 active markets" in cli.missing_warning(both, streaks)
+    assert not streaks
+
+
+def test_snapshot_pending_alert_streak_starts_after_startup_grace():
+    pending = {"XUSDT": "snapshot_pending"}
+    missing = {**pending, "YUSDT": "stale_book"}
+    streaks = {}
+    assert cli.missing_warning(missing, streaks, startup_grace=True) is None
+    warning = cli.missing_warning(missing, streaks, startup_grace=True)
+    assert "Stale book\nYUSDT" in warning
+    assert "XUSDT" not in warning
+    assert cli.missing_warning(pending, streaks, startup_grace=True) is None
+    assert not streaks
+    assert cli.missing_warning(pending, streaks) is None
+    assert "Snapshot pending\nXUSDT" in cli.missing_warning(pending, streaks)
+
+
+def test_missing_warnings_group_symbols_under_each_reason():
+    missing = {
+        "AMATUSDT": "snapshot_pending",
+        "AMCUSDT": "snapshot_pending",
+        "1000CHEEMSUSDT": "stale_book",
+    }
+    streaks = dict.fromkeys(missing, 1)
+    assert cli.missing_warning(missing, streaks).split("\n\n") == [
+        "3 active markets missing data for 2 consecutive cycles.",
+        "Stale book\n1000CHEEMSUSDT",
+        "Snapshot pending\nAMATUSDT\nAMCUSDT",
+    ]
 
 
 def test_transient_rebuild_and_quiet_cycle_only_log_locally(tmp_path):
@@ -527,10 +723,7 @@ def test_transient_rebuild_and_quiet_cycle_only_log_locally(tmp_path):
         patch.object(cli, "send_discord_alert") as alert,
     ):
         assert asyncio.run(cli.run(args)) == 2
-        alert.assert_awaited_once()
-        message = alert.await_args.args[0]
-        assert "Cycle 6" in message and "XUSDT (quiet_market)" in message
-        assert "coverage_exhausted" not in message
+        alert.assert_not_awaited()
 
     with closing(sqlite3.connect(path)) as db:
         assert dict(db.execute(
