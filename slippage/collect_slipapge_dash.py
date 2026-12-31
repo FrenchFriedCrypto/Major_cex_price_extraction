@@ -15,6 +15,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from slippage.dashboard import (
+    DEFAULT_BATCHES_DB,
     DEFAULT_DB,
     DashboardData,
     DashboardError,
@@ -97,6 +98,12 @@ def make_handler(data):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
+    parser.add_argument(
+        "--batches-db",
+        type=Path,
+        default=DEFAULT_BATCHES_DB,
+        help="symbol membership database (default: repository batches.db)",
+    )
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument(
         "--max-rows",
@@ -117,7 +124,7 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
-    data = DashboardData(args.db, max_rows=args.max_rows)
+    data = DashboardData(args.db, batches_db=args.batches_db, max_rows=args.max_rows)
     try:
         with ThreadingHTTPServer(
             ("127.0.0.1", args.port), make_handler(data)

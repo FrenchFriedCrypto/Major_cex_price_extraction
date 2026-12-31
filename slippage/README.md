@@ -250,6 +250,11 @@ by the Python command (opening the HTML file directly cannot query SQLite).
 If the database has not been created yet, the page shows a recoverable error and
 retries automatically.
 
+Use **Symbol universe** to show all loaded observations, observations for any
+symbol in `batches.db`, or observations for members of one dated batch. Batch
+dates label the membership window. **Time window** filters observation timestamps.
+Use `--batches-db` to select a different membership database.
+
 Features include full-fill rate, mean/median/P95/worst slippage, notional-weighted
 slippage, spread, depth impact, buy/sell time series, requested-size comparison,
 sortable market statistics, collection outcomes and failure reasons. Filter by

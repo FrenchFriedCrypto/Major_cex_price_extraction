@@ -25,7 +25,7 @@ from slippage.calculation import (
     measure,
 )
 from slippage.collection import Collector, ExchangeClock, WebSocketFailure, utc_ms
-from slippage.dashboard import DashboardData, parse_filters
+from slippage.dashboard import DashboardData, DashboardError, parse_filters
 from slippage.model import BookView, MarketRules, Size, Unavailable, UnavailableMarket
 from slippage.precision import CALCULATION_PRECISION, round_measurement
 from slippage.schema import APPLICATION_ID, SCHEMA_VERSION, decimal_sql, pack_decimal
@@ -49,9 +49,11 @@ def disable_live_webhook(monkeypatch):
     monkeypatch.setattr(cli, "DISCORD_WEBHOOK_URL", "")
 
 
-def observation(value="1", side="buy", *, cycle="cycle", book=BOOK, optimax=False):
+def observation(
+    value="1", side="buy", *, cycle="cycle", book=BOOK, market=MARKET, optimax=False
+):
     return measure(
-        MARKET,
+        market,
         Size("base_quantity", D(value)),
         side,
         book,
@@ -1052,6 +1054,48 @@ def test_detailed_round_trip_and_toggle(tmp_path):
     assert data["sources"] == {"websocket": 3}
     assert data["observations"][0]["cycle_id"] == "next"
     assert data["observations"][1]["best_bid"] == "99"
+
+
+def test_dashboard_filters_by_batch_membership(tmp_path):
+    path = tmp_path / "measurements.sqlite3"
+    store = MetricsStore(path, optimax=True)
+    store.add([
+        observation(side=side, market=replace(MARKET, symbol=symbol))
+        for symbol in ("XUSDT", "YUSDT", "ZUSDT", "OTHERUSDT")
+        for side in ("buy", "sell")
+    ])
+    asyncio.run(store.close())
+
+    batches = tmp_path / "batches.db"
+    dashboard = DashboardData(path, batches_db=batches, refresh_seconds=0)
+    all_rows = dashboard.payload(parse_filters(""))
+    assert all_rows["summary"]["observations"] == 8
+    assert not all_rows["options"]["batches_available"]
+    assert not batches.exists()
+    with pytest.raises(DashboardError, match="Cannot read batch windows or symbols"):
+        dashboard.payload(parse_filters("universe=batches"))
+
+    with closing(sqlite3.connect(batches)) as db:
+        db.executescript("""
+            CREATE TABLE date_batches(batch_id, real_start_date, real_end_date);
+            INSERT INTO date_batches VALUES
+                (1, '2024-01-01', '2024-06-30'),
+                (2, '2024-07-01', '2024-12-31'),
+                (3, '2025-01-01', '2025-06-30');
+            CREATE TABLE batch_top_symbols(batch_id, symbol);
+            INSERT INTO batch_top_symbols VALUES
+                (1, ' xusdt '), (1, 'YUSDT'), (2, 'YUSDT'), (2, 'ZUSDT');
+        """)
+
+    union = dashboard.payload(parse_filters("universe=batches"))
+    assert union["summary"]["observations"] == 6
+    assert [window["id"] for window in union["options"]["batch_windows"]] == [3, 2, 1]
+    assert {row["symbol"] for row in union["markets"]} == {"XUSDT", "YUSDT", "ZUSDT"}
+    batch = dashboard.payload(parse_filters("universe=batch:1&side=buy"))
+    assert batch["summary"]["observations"] == 2
+    assert {row["symbol"] for row in batch["observations"]} == {"XUSDT", "YUSDT"}
+    assert all(row["side"] == "buy" for row in batch["observations"])
+    assert dashboard.payload(parse_filters("universe=batch:3"))["summary"]["observations"] == 0
 
 
 def test_decimal_encoding_is_exact():

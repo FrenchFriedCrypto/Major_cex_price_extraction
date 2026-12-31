@@ -19,6 +19,7 @@ from .calculation import OPTIMAX_FIELDS
 from .precision import COST_DP, DEPTH_IMPACT_BPS_DP, SLIPPAGE_BPS_DP, SPREAD_BPS_DP
 from .schema import DEFAULT_DB, STATUSES, database_version
 
+DEFAULT_BATCHES_DB = Path(__file__).resolve().parents[1] / "batches.db"
 PAGE_SIZE = 50
 COLUMNS = [
     "rowid",
@@ -110,7 +111,9 @@ def summarize(rows):
 
 def parse_filters(query):
     raw = parse_qs(query, keep_blank_values=True, max_num_fields=12)
-    allowed = {"market", "exact", "side", "size", "status", "minutes", "page"}
+    allowed = {
+        "universe", "market", "exact", "side", "size", "status", "minutes", "page"
+    }
     if set(raw) - allowed or any(len(v) != 1 for v in raw.values()):
         raise ValueError("Unknown or repeated filter.")
     filters = {k: v[0] for k, v in raw.items()}
@@ -128,6 +131,8 @@ def parse_filters(query):
             raise ValueError(f"Invalid {key} filter.")
     if len(filters.get("size", "")) > 100:
         raise ValueError("Invalid size filter.")
+    if len(filters.get("universe", "")) > 26:
+        raise ValueError("Invalid symbol universe.")
     try:
         page = int(filters.get("page", "1"))
         if not 1 <= page <= 20000:
@@ -139,10 +144,18 @@ def parse_filters(query):
 
 
 class DashboardData:
-    def __init__(self, path=DEFAULT_DB, *, max_rows=100_000, refresh_seconds=15):
+    def __init__(
+        self,
+        path=DEFAULT_DB,
+        *,
+        batches_db=DEFAULT_BATCHES_DB,
+        max_rows=100_000,
+        refresh_seconds=15,
+    ):
         if not 1 <= max_rows <= 1_000_000:
             raise ValueError("max_rows must be between 1 and 1000000")
         self.path = Path(path).resolve()
+        self.batches_path = Path(batches_db).resolve()
         self.max_rows = max_rows
         self.refresh_seconds = refresh_seconds
         self.lock = threading.Lock()
@@ -177,6 +190,41 @@ class DashboardData:
             connection.close()
             raise
 
+    def load_batches(self):
+        try:
+            with closing(
+                sqlite3.connect(
+                    self.batches_path.as_uri() + "?mode=ro", uri=True, timeout=2
+                )
+            ) as connection:
+                connection.execute("BEGIN")
+                windows = [
+                    {
+                        "key": f"batch:{batch_id}",
+                        "id": batch_id,
+                        "start_date": start,
+                        "end_date": end,
+                    }
+                    for batch_id, start, end in connection.execute(
+                        "SELECT batch_id, real_start_date, real_end_date FROM date_batches "
+                        "ORDER BY real_start_date DESC, batch_id DESC"
+                    )
+                ]
+                members = connection.execute(
+                    "SELECT DISTINCT batch_id, UPPER(TRIM(symbol)) FROM batch_top_symbols "
+                    "WHERE TRIM(symbol) <> ''"
+                ).fetchall()
+        except sqlite3.Error:
+            return None, []
+
+        symbols = {window["key"]: set() for window in windows}
+        symbols["batches"] = {symbol for _, symbol in members}
+        for batch_id, symbol in members:
+            key = f"batch:{batch_id}"
+            if key in symbols:
+                symbols[key].add(symbol)
+        return symbols, windows
+
     def refresh(self):
         if time.monotonic() - self.loaded_at < self.refresh_seconds:
             return
@@ -198,6 +246,7 @@ class DashboardData:
                 )
             )
         self.rows = rows
+        self.batch_symbols, self.batch_windows = self.load_batches()
         self.loaded_at = time.monotonic()
         self.loaded_ms = int(time.time() * 1000)
         self.responses.clear()
@@ -220,6 +269,17 @@ class DashboardData:
                 ) from exc
 
     def build_payload(self, filters):
+        universe = filters.get("universe", "")
+        symbols = None
+        if universe:
+            if self.batch_symbols is None:
+                raise DashboardError(
+                    f"Cannot read batch windows or symbols from {self.batches_path.name}. "
+                    "Check --batches-db or select All observations."
+                )
+            if universe not in self.batch_symbols:
+                raise ValueError("Unknown symbol universe. Choose an available batch window.")
+            symbols = self.batch_symbols[universe]
         sizes = sorted(
             {(r.sizing_mode, r.size_key) for r in self.rows},
             key=lambda v: (v[0], number(v[1]) or 0, v[1]),
@@ -233,7 +293,8 @@ class DashboardData:
         rows = [
             r
             for r in self.rows
-            if (
+            if (symbols is None or r.symbol in symbols)
+            and (
                 not filters["market"]
                 or (
                     r.symbol == filters["market"]
@@ -317,7 +378,11 @@ class DashboardData:
                 "filtered_end_ms": end,
             },
             "options": {
-                "sizes": [{"mode": m, "value": v, "key": f"{m}:{v}"} for m, v in sizes]
+                "sizes": [
+                    {"mode": m, "value": v, "key": f"{m}:{v}"} for m, v in sizes
+                ],
+                "batches_available": self.batch_symbols is not None,
+                "batch_windows": self.batch_windows,
             },
             "summary": summarize(rows),
             "markets": markets,

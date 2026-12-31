@@ -186,6 +186,10 @@ input[type=checkbox] {
 .filters .market-filter {
   flex:1.45;
 }
+.filters .universe-filter {
+  flex:1.65;
+  min-width:240px;
+}
 input[type=search],select {
   width:100%;
   min-width:0;
@@ -627,6 +631,9 @@ dd {
   .filters .market-filter {
     flex:1 1 210px;
   }
+  .filters .universe-filter {
+    flex:1 1 250px;
+  }
   .heading {
     align-items:flex-start;
   }
@@ -664,6 +671,9 @@ dd {
   }
   .filters label,.filters .market-filter {
     flex:1 1 135px;
+  }
+  .filters .universe-filter {
+    flex-basis:100%;
   }
   .stats {
     grid-template-columns:repeat(2,minmax(0,1fr));

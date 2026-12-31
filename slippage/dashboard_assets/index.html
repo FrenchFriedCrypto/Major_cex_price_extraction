@@ -17,6 +17,11 @@
     <div id="scope" class="scope" role="status">Loading the latest measurements…</div>
     <form id="filters" class="filters" aria-label="Filter observations">
       <input id="market-exact" name="exact" type="hidden" value="">
+      <label class="universe-filter">Symbol universe<select id="universe" name="universe">
+        <option value="">All observations</option>
+        <option id="batch-union" value="batches" disabled>All batches.db symbols</option>
+        <optgroup id="batch-windows" label="Batch windows" hidden></optgroup>
+      </select></label>
       <label class="market-filter">Market search<input id="market" name="market" type="search" placeholder="All markets, e.g. BTC" maxlength="40" autocomplete="off"></label>
       <label>Time window<select id="minutes" name="minutes"><option value="">Loaded window</option value="15">Last 15 minutes</option><option value="60">Last hour</option><option value="360">Last 6 hours</option><option value="1440">Last 24 hours</option></select></label>
       <label>Order side<select id="side" name="side"><option value="">Buy + sell</option><option value="buy">Buy</option><option value="sell">Sell</option></select></label>
@@ -40,7 +45,7 @@
     </div>
     <section class="panel market-panel"><div class="panel-heading"><div><h2>Market breakdown <span id="market-badge" class="badge">0</span></h2><p>Compare markets in the selected window. Select a market to drill in.</p></div><button id="export" class="subtle" type="button" disabled>↓ Export markets</button></div>
       <div class="table-scroll"><table id="markets-table"><caption class="sr-only">Market statistics for the selected filters. Column buttons change sorting.</caption><thead><tr>
-        <th scope="col"><button data-sort="symbol">Market ↕</button></th><th scope="col" class="numeric"><button data-sort="observations">Samples ↕</button></th><th scope="col" class="numeric"><button data-sort="complete_pct">Full fill % ↕</button></th><th scope="col" class="numeric"><button data-sort="mean_bps">Mean bps ↕</button></th><th scope="col" class="numeric"><button data-sort="p95_bps">P95 bps ↕</button></th><th scope="col" class="numeric"><button data-sort="buy_bps">Buy bps ↕</button></th><th scope="col" class="numeric"><button data-sort="sell_bps">Sell bps ↕</button></th><th scope="col" class="numeric"><button data-sort="mean_cost_usd">Mean cost USD ↕</button></th><th scope="col" class="numeric">Partial / invalid / unavailable</th><th scope="col">Latest · UTC</th>
+        <th scope="col"><button data-sort="symbol">Market ↕</button></th><th scope="col" class="numeric"><button data-sort="observations">Samples ↕</button></th><th scope="col" class="numeric"><button data-sort="complete_pct">Full fill % ↕</button></th><th scope="col" class="numeric"><button data-sort="mean_bps">Mean bps ↕</button></th><th scope="col" class="numeric"><button data-sort="p95_bps">P95 bps ↕</button></th><th scope="col" class="numeric"><button data-sort="buy_bps">Buy bps ↕</button></th><th scope="col" class="numeric"><button data-sort="sell_bps">Sell bps ↕</button></th><th scope="col" class="numeric">Partial / invalid / unavailable</th><th scope="col">Latest · UTC</th>
       </tr></thead><tbody id="markets-body"></tbody></table></div>
     </section>
     <div class="health-grid">

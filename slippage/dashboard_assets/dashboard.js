@@ -88,7 +88,7 @@ function renderMarkets() {
   });
   target.replaceChildren();
   document.querySelectorAll("[data-sort]").forEach(button => button.parentElement.setAttribute("aria-sort", button.dataset.sort === state.sort ? (state.direction === 1 ? "ascending" : "descending") : "none"));
-  if (!rows.length) { emptyRow(target, 10, "No markets match these filters."); return; }
+  if (!rows.length) { emptyRow(target, 9, "No markets match these filters."); return; }
   const fragment = document.createDocumentFragment();
   for (const market of rows) {
     const tr = element("tr"), link = element("button", market.symbol, "market-link");
@@ -96,7 +96,6 @@ function renderMarkets() {
     link.addEventListener("click", () => { $("market").value = market.symbol; $("market-exact").value = "1"; filtersChanged(); $("market").focus(); });
     cell(tr, link); cell(tr, fmt(market.observations, 0), "numeric"); cell(tr, fmt(market.complete_pct, 1), "numeric");
     for (const key of ["mean_bps", "p95_bps", "buy_bps", "sell_bps"]) cell(tr, fmtBps(market[key]), "numeric");
-    cell(tr, fmt(market.mean_cost_usd, state.data.precision.cost), "numeric");
     cell(tr, ["insufficient_depth", "invalid_size", "unavailable"].map(k => fmt(market.statuses[k], 0)).join(" / "), "numeric muted");
     cell(tr, utc(market.latest_ms, true), "muted"); fragment.append(tr);
   }
@@ -140,6 +139,16 @@ function render(data) {
   text("connection", scope.end_ms === null ? "Waiting for samples" : stale ? "No recent samples" : "Recent samples");
   $("connection").className = `connection ${stale ? "stale" : "fresh"}`;
   text("scope", `${scope.truncated ? "Limited to latest" : "Loaded"} ${fmt(scope.loaded_rows, 0)} observations · ${utc(scope.start_ms)} → ${utc(scope.end_ms)} UTC · Checked ${utc(scope.refreshed_ms, true)} UTC${scope.truncated ? " · Earlier history excluded" : ""}`);
+  const universe = $("universe").value;
+  const batchUnion = $("batch-union"), batchWindows = $("batch-windows");
+  batchUnion.disabled = !data.options.batches_available;
+  batchUnion.textContent = batchUnion.disabled ? "batches.db unavailable" : "All batches.db symbols";
+  const windows = data.options.batch_windows ?? [];
+  batchWindows.replaceChildren(...windows.map(window => new Option(
+    `Batch ${window.id} (${window.start_date} to ${window.end_date})`, window.key
+  )));
+  batchWindows.hidden = !windows.length;
+  $("universe").value = universe;
   const selected = $("size").value;
   $("size").replaceChildren(new Option("All collected sizes", ""), ...data.options.sizes.map(s => new Option(sizeLabel(s.mode, s.value), s.key)));
   $("size").value = selected;
@@ -176,6 +185,7 @@ async function load() {
   const timeout = setTimeout(() => controller.abort(), 30000);
   $("refresh").disabled = true; $("main").setAttribute("aria-busy", "true");
   const query = new URLSearchParams(new FormData($("filters"))); query.set("page", state.page);
+  if (!query.get("universe")) query.delete("universe");
   try {
     const response = await fetch(`/api/dashboard?${query}`, {signal: controller.signal});
     const data = await response.json();
@@ -197,7 +207,7 @@ async function load() {
 }
 function filtersChanged() { state.page = 1; load(); }
 $("filters").addEventListener("submit", event => { event.preventDefault(); filtersChanged(); });
-for (const id of ["minutes", "side", "size", "status"]) $(id).addEventListener("change", filtersChanged);
+for (const id of ["universe", "minutes", "side", "size", "status"]) $(id).addEventListener("change", filtersChanged);
 let searchTimer;
 $("market").addEventListener("input", () => { $("market-exact").value = ""; clearTimeout(searchTimer); searchTimer = setTimeout(filtersChanged, 300); });
 $("reset-filters").addEventListener("click", () => { clearTimeout(searchTimer); $("filters").reset(); filtersChanged(); });
