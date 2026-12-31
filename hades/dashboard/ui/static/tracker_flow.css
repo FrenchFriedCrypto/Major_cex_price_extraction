@@ -1,0 +1,21 @@
+.track-button{font-size:11px;min-height:31px;padding:5px 11px;border-color:var(--track-button-border);color:var(--track-button-text);background:var(--track-button-bg);white-space:nowrap}
+.track-dialog{width:min(760px,calc(100vw - 24px));max-height:min(86vh,900px);overflow:auto;border:1px solid var(--line);border-radius:var(--radius-panel);padding:var(--space-5);box-shadow:var(--shadow-dialog);color:var(--ink)}
+.track-dialog::backdrop{background:var(--track-dialog-bg)}
+.track-dialog-head{display:flex;justify-content:space-between;align-items:center;gap:var(--space-3)}
+.track-dialog-head h2{font-size:20px}
+.track-dialog-head button{font-size:20px}
+.track-dialog #track-preview-feedback{min-height:1.4em;color:var(--muted)}
+.track-dialog #track-preview-feedback.error{color:var(--red)}
+.track-preview-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-2);margin:var(--space-3) 0}
+.track-preview-facts>div,.track-preview-instrument{border:1px solid var(--line);border-radius:5px;padding:var(--space-2) var(--space-3);min-width:0;overflow-wrap:anywhere}
+.track-preview-facts span{display:block;color:var(--muted);font-size:10px}
+.track-preview-facts strong{font-size:12px}
+.track-dialog h3{margin:var(--space-4) 0 var(--space-2)}
+.track-dialog pre,.tracked-panel pre{max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--research-chart-gradient);border:1px solid var(--line);padding:var(--space-3);font-size:11px}
+.track-preview-instrument{margin:var(--space-2) 0}
+.track-preview-instrument p{margin:4px 0;font-size:11px}
+.track-dialog form{border-top:1px solid var(--line);margin-top:var(--space-4);padding-top:var(--space-4)}
+.track-dialog form label{display:block;margin:0 0 var(--space-3);font-size:11px;font-weight:600}
+.track-dialog form input,.track-dialog form textarea{display:block;width:100%;margin-top:5px;padding:var(--space-2);border:1px solid var(--viewer-controls-border);border-radius:var(--radius-control)}
+#track-preview-success{padding:var(--space-3);background:var(--tracker-page-feedback-bg);border:1px solid var(--track-preview-success-border);border-radius:5px}
+@media(max-width:540px){.track-preview-facts{grid-template-columns:1fr}.track-dialog{padding:var(--space-3)}}

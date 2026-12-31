@@ -1,0 +1,8 @@
+{
+  "version": "demo-source-v1",
+  "description": "Synthetic source instructions only. No majority-vote instruction and no real aggregation policy.",
+  "entry_required": ["entry_condition", "execution_time", "size", "price", "stop", "target", "planned_exit"],
+  "exit_required": ["execution_time", "size", "price"],
+  "requires_known_position": true,
+  "conflict_rule": "Distinct directional intents within the same instrument and explicitly comparable group require review. Context and neutral intents do not vote."
+}

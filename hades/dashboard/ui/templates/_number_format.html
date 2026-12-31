@@ -1,0 +1,12 @@
+{% macro grouped_number(value, digits=none, suffix='') -%}
+  {%- if value is none -%}
+    <span class="muted-text">Unavailable</span>
+  {%- else -%}
+    {%- if value is number and value is not boolean -%}
+      {{- ('{:,.' ~ digits ~ 'f}' if digits is not none else '{:,}').format(value) -}}
+    {%- else -%}
+      {{- value -}}
+    {%- endif -%}
+    {{- suffix -}}
+  {%- endif -%}
+{%- endmacro %}

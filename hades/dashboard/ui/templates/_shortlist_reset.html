@@ -1,0 +1,19 @@
+{% macro reset_control(preview, app_id, label) %}
+  <h3>Reset shortlist</h3>
+  <p id="shortlist-reset-description">Move every <strong>Shortlisted</strong> {{ label }} parameter to <strong>Candidate</strong>, including parameters present in the dataset. This covers all pages regardless of note filters. Notes, tags and review provenance are kept. Published snapshots remain active until separately deactivated.</p>
+  <button type="button" class="danger-button reset-shortlist" aria-describedby="shortlist-reset-description" aria-haspopup="dialog" data-app-id="{{ app_id }}" data-app-label="{{ label }}" data-count="{{ preview.count }}" data-snapshot-id="{{ preview.snapshot_id }}" {{ 'disabled' if not preview.count else '' }}>Reset shortlist ({{ preview.count }})</button>
+  {% if not preview.count %}<p class="small">No shortlisted parameters to reset.</p>{% endif %}
+  <p id="shortlist-reset-feedback" role="status" tabindex="-1" hidden></p>
+{% endmacro %}
+
+{% macro reset_dialog(label, app_id) %}
+<dialog id="shortlist-reset-dialog" aria-labelledby="shortlist-reset-title" aria-describedby="shortlist-reset-confirm-description shortlist-reset-effects">
+  <form id="shortlist-reset-form">
+    <div class="dialog-head"><h2 id="shortlist-reset-title">Reset {{ label }} shortlist</h2><button type="button" class="shortlist-reset-cancel" aria-label="Cancel shortlist reset" autofocus>×</button></div>
+    <p id="shortlist-reset-confirm-description"></p>
+    <p id="shortlist-reset-effects">Notes, tags and review provenance will be kept. Published snapshots are unchanged; deactivate an active snapshot separately.</p>
+    <div class="row-buttons"><button type="button" class="shortlist-reset-cancel">Cancel</button><button type="submit" class="danger-button">Reset all to Candidate</button></div>
+  </form>
+</dialog>
+<script src="/static/shortlist_reset.js" defer></script>
+{% endmacro %}

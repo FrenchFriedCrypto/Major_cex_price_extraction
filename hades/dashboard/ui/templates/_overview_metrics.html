@@ -1,0 +1,11 @@
+{% from "_number_format.html" import grouped_number %}
+{% macro overview_metrics(parameter_results=none, canonical_events=none, symbols=none,
+                         parameter_detail='', event_detail='', symbol_detail='') -%}
+<div class="metrics research-metrics overview-metrics" aria-label="Research overview totals">
+  {% for label, value, detail in [('Parameter results', parameter_results, parameter_detail),
+                                  ('Canonical events', canonical_events, event_detail),
+                                  ('Symbols', symbols, symbol_detail)] %}
+  <div class="metric"><span>{{ label }}</span><strong>{{ grouped_number(value|default(none)) }}</strong>{% if detail %}<p>{{ detail }}</p>{% endif %}</div>
+  {% endfor %}
+</div>
+{%- endmacro %}

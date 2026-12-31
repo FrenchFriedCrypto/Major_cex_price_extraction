@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Fair Value · Research explorer</title>
+  <style>__REPORT_CSS__</style>
+</head>
+<body>
+<a class="skip" href="#filters">Skip to filters</a>
+<header class="masthead"><div class="brand"><span class="brand-mark">α</span> ALPHACUBE <span>/ RESEARCH</span></div><span class="pill">OFFLINE SNAPSHOT</span></header>
+<main>
+  <section class="intro">
+    <div><p class="eyebrow">CONSOLIDATION → DISCOUNT → RECOVERY</p><h1>Is there a pattern<br>behind fair value?</h1><p class="lede">Explore the default rule, its special parameters, and the evidence that survives a closer look.</p></div>
+    <div id="run-summary" class="run-summary"></div>
+  </section>
+  <div id="status" class="status" role="status" aria-live="polite">Unpacking the saved research results…</div>
+  <noscript><p class="status error">Enable JavaScript to view the embedded data and interactive graphs.</p></noscript>
+  <div id="report" hidden>
+    <section id="filters" class="filters" aria-label="Research filters" tabindex="-1">
+      <label>Run<select id="run"></select></label>
+      <label class="study-select">Study<select id="study"></select></label>
+      <label>Horizon<select id="horizon"></select></label>
+      <label class="wide">Outcome & costs per side<select id="scenario"></select></label>
+      <label>Period<select id="scope"></select></label>
+      <label>Symbol<select id="symbol"></select></label>
+      <button id="reset" class="secondary">Reset view</button>
+    </section>
+    <p id="scope-note" class="scope-note"></p>
+    <section id="kpis" class="kpis" aria-label="Selected study statistics"></section>
+    <section class="section">
+      <div class="section-heading"><div><p class="eyebrow">01 / READ THE EVIDENCE</p><h2 id="selection-title">The combined rule</h2></div><span id="sample-badge" class="pill"></span></div>
+      <div id="insights" class="insights"></div>
+      <p id="uncertainty" class="footnote"></p>
+      <div class="chart-grid">
+        <article class="panel"><h3>Return distribution</h3><p>Completed outcomes, with the full tails retained.</p><div id="distribution" class="chart" role="img" aria-label="Distribution of completed returns"></div></article>
+        <article class="panel"><h3>Does it repeat across years?</h3><p>Grouped by UTC signal year within the selected period.</p><div id="years" class="chart" role="img" aria-label="Mean and median returns by signal year"></div></article>
+      </div>
+    </section>
+    <section class="section">
+      <div class="section-heading"><div><p class="eyebrow">02 / CHALLENGE THE PARAMETERS</p><h2>Compare the rule with its alternatives</h2></div>
+        <div class="inline-controls"><label>Comparison metric<select id="metric"><option value="median">Median return</option><option value="mean">Mean return</option><option value="equalSymbol">Equal-symbol mean</option><option value="win">Win rate</option></select></label><label>Minimum closed<input id="minimum" type="number" min="0" step="1" value="5"></label></div></div>
+      <p class="scope-note">These comparisons use each study’s own events. Their samples differ. The common-eligibility check below offers a stricter comparison. The minimum only filters comparison displays.</p>
+      <div class="chart-grid">
+        <article class="panel"><h3>Combinations, removals & controls</h3><p>Compare the tested indicator subsets and controls. Remove one voter to assess its contribution.</p><div id="controls" class="chart" role="img" aria-label="Combined rule, candidate removals, neighbors and controls"></div></article>
+        <article class="panel"><h3>All solo parameter settings</h3><p>One candidate at a time. Hover for sample size; click a cell to inspect it.</p><div id="variants" class="chart" role="img" aria-label="Candidate variant heatmap"></div></article>
+      </div>
+      <article class="panel table-panel"><div class="panel-top"><h3>Exact study results</h3><span id="study-count" class="muted"></span></div><p>Sorted by the selected comparison metric. Select any study to inspect its outcomes. Zero-event settings appear when the minimum is 0.</p><div class="table-scroll"><table><thead><tr><th scope="col">Study</th><th scope="col">Closed</th><th scope="col">Unresolved</th><th scope="col">Symbols</th><th scope="col">Mean %</th><th scope="col">Median %</th><th scope="col">Equal-symbol %</th><th scope="col">Win %</th><th scope="col">Worst %</th></tr></thead><tbody id="studies-body"></tbody></table></div></article>
+      <article class="panel"><h3>Selected combination vs. individual indicators on common eligible dates</h3><p>Equal-weight average of the script’s within-symbol differences (percentage points). Positive favors the selected study. Hover for paired-symbol and event counts. Each combination is compared with individual indicators at the configured variants; the explicit combined rule also has its original controls.</p><div id="matched" class="chart" role="img" aria-label="Selected study excess returns against individual indicators on common eligible dates"></div><p id="matched-note" class="footnote"></p></article>
+    </section>
+    <section class="section">
+      <div class="section-heading"><div><p class="eyebrow">03 / LOOK UNDER THE AVERAGE</p><h2>Concentration, downside & individual outcomes</h2></div></div>
+      <div class="chart-grid">
+        <article class="panel"><h3>Which symbols drive the sample?</h3><p>Up to 20 symbols with the most completed events. Hover for counts; click to filter.</p><div id="symbols" class="chart" role="img" aria-label="Returns for symbols with most completed events"></div></article>
+        <article class="panel"><h3>Return versus adverse excursion</h3><p>Completed outcomes with complete excursion paths only; missing paths are excluded.</p><div id="excursions" class="chart" role="img" aria-label="Adverse excursion versus completed return"></div></article>
+      </div>
+      <article class="panel table-panel"><div class="panel-top"><div><h3>Outcome ledger</h3><p id="ledger-note"></p></div><div class="inline-controls"><label>Order<select id="trade-sort"><option value="date">Newest signal</option><option value="best">Best return</option><option value="worst">Worst return</option></select></label><button id="export">Export filtered CSV</button></div></div>
+        <div class="table-scroll"><table><thead><tr><th scope="col">Symbol</th><th scope="col">Signal UTC</th><th scope="col">Entry UTC</th><th scope="col">Exit UTC</th><th scope="col">Status</th><th scope="col">Return %</th><th scope="col">MAE %</th><th scope="col">Exit reason</th></tr></thead><tbody id="trades-body"></tbody></table></div>
+        <div class="pager"><button id="previous" class="secondary">Previous</button><span id="page-info" aria-live="polite"></span><button id="next" class="secondary">Next</button></div>
+      </article>
+    </section>
+    <section class="section">
+      <div class="section-heading"><div><p class="eyebrow">04 / KNOW WHAT WAS TESTED</p><h2>Parameters & research boundaries</h2></div></div>
+      <article class="panel"><h3>Selected study parameters</h3><p id="selected-params"></p><div class="table-scroll"><table><thead><tr><th scope="col">Candidate</th><th scope="col">Role in selected study</th><th scope="col">Selected parameters</th><th scope="col">What makes it different</th></tr></thead><tbody id="params-body"></tbody></table></div></article>
+      <div class="chart-grid">
+        <article class="panel"><h3>Shared votes are not independent evidence</h3><p>Full-run Jaccard overlap: days both vote ÷ days either votes, pooled across symbols using the run’s configured variants. This panel is independent of the filters above.</p><div id="dependence" class="chart" role="img" aria-label="Pairwise overlap of candidate votes"></div></article>
+        <article class="panel"><h3>How to use this report</h3><ul class="reading-list"><li>Start with the combined rule. Compare the mean with the median, equal-symbol mean, and the result after removing the best event.</li><li>Check whether a pattern repeats across years, symbols, and neighboring solo parameters. Small cells are hypotheses, not winners.</li><li>Compare the fixed, reference-recovery, and risk exits. Event-study close marks and next-open simulations answer different questions.</li><li>Use the common-eligibility panel to challenge differences caused by different sample dates.</li><li>The declared held-out period is retrospective once inspected. A promising idea needs a new, predeclared test window and realistic costs.</li></ul><div id="cost-note" class="callout"></div></article>
+      </div>
+      <details class="panel"><summary>All variant definitions & exact run configuration</summary><div id="variant-key" class="table-scroll"></div><pre id="configuration"></pre></details>
+      <details class="panel"><summary>Source coverage, provenance & limitations</summary><p id="provenance"></p><div id="coverage"></div><ul id="limitations"></ul><p class="footnote">This HTML is a saved snapshot. Regenerate with <code>python "regime research/hades/core/fair_value_report.py"</code> after publishing another run. No network connection or local server is required.</p></details>
+    </section>
+    <footer>ALPHACUBE / FAIR VALUE RESEARCH <span>Statistical price references · Exploratory evidence · No portfolio interpretation</span></footer>
+  </div>
+</main>
+<script>__PLOTLY_JS__</script>
+<script>__ANALYTICS_JS__</script>
+<script id="report-data" type="application/octet-stream">__REPORT_DATA__</script>
+<script>__REPORT_JS__</script>
+</body>
+</html>

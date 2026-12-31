@@ -1,0 +1,18 @@
+[
+ {"id":"crash","family":"demo-crash","name":"Retest / one shot","symbol":"ETH","intent":"enter_long"},
+ {"id":"twap","family":"demo-crash","name":"Retest / TWAP","symbol":"ETH","intent":"enter_long","twap":true},
+ {"id":"dip","family":"demo-dip","name":"Dip / exit","symbol":"ETH","intent":"exit_long"},
+ {"id":"trend","family":"demo-trend","name":"Trend / entry","symbol":"BTC","intent":"enter_long","parameters":true},
+ {"id":"momentum","family":"demo-momentum","name":"Momentum / entry","symbol":"BTC","intent":"enter_long","parameters":true},
+ {"id":"stale","family":"demo-stale","name":"Expired observation","symbol":"SOL","intent":"enter_long","stale":true},
+ {"id":"partial","family":"demo-partial","name":"Partial evaluation","symbol":"XRP","intent":"enter_long","after":"partial"},
+ {"id":"failed","family":"demo-failed","name":"Failed evaluation","symbol":"ADA","intent":"enter_long","after":"fail"},
+ {"id":"neutral","family":"demo-neutral","name":"Explicit no signal","symbol":"BTC","intent":"no_signal"},
+ {"id":"context","family":"demo-context","name":"Market context","symbol":"BTC","intent":"watch","context":true},
+ {"id":"horizon","family":"demo-trend","name":"Long horizon","symbol":"BTC","intent":"exit_long","long":true},
+ {"id":"perp","family":"demo-perp","name":"Perpetual / short","symbol":"BTC","intent":"enter_short","market":"perpetual"},
+ {"id":"variant-a","family":"demo-variants","name":"Related variant A","symbol":"DOGE","intent":"enter_long","market":"perpetual"},
+ {"id":"variant-b","family":"demo-variants","name":"Related variant B","symbol":"DOGE","intent":"enter_short","market":"perpetual"},
+ {"id":"empty","family":"demo-empty","name":"Empty evaluated scope","symbol":"LINK","intent":"no_signal","empty":true},
+ {"id":"disabled","family":"demo-disabled","name":"Disabled source","symbol":"ETH","intent":"enter_long","disabled":true}
+]

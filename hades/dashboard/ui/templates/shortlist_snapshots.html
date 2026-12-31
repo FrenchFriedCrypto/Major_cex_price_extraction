@@ -1,0 +1,66 @@
+{% from "_shortlist_reset.html" import reset_control %}
+{% set batch = shortlist_batch %}
+{% set previous = shortlist_status.last_published %}
+<div class="research-grid two shortlist-snapshots">
+  <article class="panel published-snapshot">
+    <div class="panel-head"><h2>Last published snapshot</h2><span class="badge {{ 'good' if shortlist_status.active else 'warn' }}">{{ 'Active' if shortlist_status.active else 'Not active' }}</span></div>
+    {% if previous %}
+    <dl class="data-list">
+      <div><dt>Parameters / markets</dt><dd>{{ previous.parameters|length }} / {{ previous.parameters|map(attribute='symbol')|unique|list|length }}</dd></div>
+      <div><dt>Published</dt><dd><time datetime="{{ previous.created_at }}">{{ previous.created_at }}</time></dd></div>
+      <div><dt>Research dataset generated</dt><dd><time datetime="{{ previous.source_artifact.generated_at }}">{{ previous.source_artifact.generated_at }}</time></dd></div>
+      <div><dt>Version</dt><dd><a href="/api/research/spikescope/shortlists/versions/{{ previous.shortlist_version }}" target="_blank" rel="noopener"><code>{{ previous.shortlist_version[:16] }}…</code></a></dd></div>
+    </dl>
+    {% if shortlist_status.last_artifact_saved %}<p><a href="/api/research/spikescope/shortlists/versions/{{ previous.shortlist_version }}/artifact">Download saved research dataset</a></p>{% else %}<p class="callout">This older publication saved parameters and provenance only. Its original research dataset was not archived.</p>{% endif %}
+    <details><summary>Published parameters · {{ previous.parameters|length }}</summary><div class="snapshot-list" tabindex="0" role="region" aria-label="Published parameters">{% for item in previous.parameters %}<div>{{ item.symbol }} · W{{ item.window_days }} / T{{ number(item.target_return_pct,1,'%') }} / H{{ item.forward_days }}d</div>{% endfor %}</div></details>
+    {% if shortlist_status.active %}<button class="danger-button deactivate-shortlist">Deactivate active shortlist</button>{% endif %}
+    {% else %}<p class="empty-inline">No snapshot has been published in this {{ mode }} runtime.</p>{% endif %}
+    <p class="small">Research edits leave the published snapshot intact. Previous versions remain available after replacement.</p>
+  </article>
+  <article class="panel current-snapshot">
+    <div class="panel-head"><h2>Current shortlisted snapshot</h2><span class="badge {{ 'good' if batch.can_publish or batch.already_published else 'warn' }}">{{ 'Matches active snapshot' if batch.already_published else 'Ready for batch review' if batch.can_publish else 'Needs attention' }}</span></div>
+    <dl class="data-list">
+      <div><dt>Parameters / markets</dt><dd>{{ batch.count }} / {{ batch.market_count }}</dd></div>
+      <div><dt>Changes from last publication</dt><dd>{{ batch.added|length }} added · {{ batch.removed|length }} removed · {{ batch.retained|length }} retained</dd></div>
+      <div><dt>Research dataset generated</dt><dd>{% if batch.source_artifact %}<time datetime="{{ batch.source_artifact.generated_at }}">{{ batch.source_artifact.generated_at }}</time>{% else %}Unavailable{% endif %}</dd></div>
+      <div><dt>Snapshot</dt><dd><code>{{ batch.batch_id[:16] }}…</code></dd></div>
+    </dl>
+    <p>Includes <strong>all {{ batch.count }} shortlisted parameters</strong> across every page. The note filters do not change this batch.</p>
+    {% if batch.already_published %}<p>This entire batch has been reviewed and published against the current dataset. Open SpikeScope Live to run an evaluation.</p>{% else %}<p>Confirm once to review every parameter against the current dataset, save the dataset and review, and activate the replacement.</p>{% endif %}
+    {% if batch.review_changed_count and not batch.already_published %}<p class="callout">{{ batch.review_changed_count }} individual reviews refer to an older or unrecorded dataset. Your confirmation reviews these together against this snapshot.</p>{% endif %}
+    <button type="button" id="publish-batch" class="primary publish-batch" data-batch-id="{{ batch.batch_id }}" data-pointer="{{ batch.expected_pointer }}" data-count="{{ batch.count }}" data-replacing="{{ 'true' if shortlist_status.active else 'false' }}" {{ 'disabled' if not batch.can_publish else '' }}>{{ 'Current batch is already published' if batch.already_published else 'Review batch and replace snapshot' if shortlist_status.active else 'Review batch and publish snapshot' }}</button>
+    <p class="small">Every parameter must pass validation. A changed dataset, shortlist, or published version requires a fresh review.</p>
+    <a class="batch-live-link" href="/live/spikescope">Open SpikeScope Live →</a>
+  </article>
+</div>
+<article class="panel missing-parameters">
+  <div class="panel-head"><h2>Missing parameters</h2><span>{{ missing_parameters.count }} to update</span></div>
+  <p>Move all saved SpikeScope parameters missing from the current artifact to <strong>Candidate</strong> and add <strong>Missing from current artifact</strong>. Includes all pages and research states, regardless of note filters. Existing notes, tags, and review history are retained.</p>
+  <button type="button" class="primary mark-all-missing-candidates" data-snapshot-id="{{ missing_parameters.snapshot_id or '' }}" {{ 'disabled' if not missing_parameters.count or missing_parameters.error else '' }}>Move all missing to Candidate + tag ({{ missing_parameters.count }})</button>
+  {% if missing_parameters.error %}<p class="callout" role="status">Missing parameters cannot be checked: {{ missing_parameters.error }}</p>{% elif not missing_parameters.count %}<p class="small">No missing saved parameters need updating.</p>{% endif %}
+  {{ reset_control(shortlist_reset, 'spikescope', 'SpikeScope') }}
+</article>
+{% if batch.errors %}
+<article class="panel batch-validation"><div class="panel-head"><h2>Batch validation · {{ batch.errors|length }} issue{{ 's' if batch.errors|length != 1 else '' }}</h2></div>
+  <p>The published snapshot will remain unchanged. Review the listed parameters and edit their research state to remove them from this batch, or restore the required dataset. Use <strong>Move all missing to Candidate + tag</strong> above to clear all missing parameters together.</p>
+  <ul class="snapshot-list" tabindex="0" aria-label="Batch validation issues">{% for issue in batch.errors %}<li>{{ issue }}</li>{% endfor %}</ul>
+</article>
+{% endif %}
+<article class="panel snapshot-parameters">
+  <details {% if batch.errors and batch.count %}open{% endif %}><summary>Review current batch parameters · {{ batch.count }}</summary>
+  <div class="table-wrap snapshot-list" tabindex="0" role="region" aria-label="Current batch parameters"><table><thead><tr><th>Market</th><th>Window</th><th>Target</th><th>Horizon</th><th>Validation</th><th>Review</th></tr></thead><tbody>
+  {% for item in batch.parameters %}<tr><td>{{ item.symbol }}</td><td>{{ item.window_days }}d</td><td>{{ number(item.target_return_pct,1,'%') }}</td><td>{{ item.forward_days }}d</td><td>{{ item.problem or 'Present in current dataset' }}</td><td><a href="/research/spikescope/detail/{{ item.token }}">Result</a> <button type="button" class="edit-annotation" data-key="{{ item.token }}" aria-label="Edit {{ item.token }}">Edit</button></td></tr>{% else %}<tr><td colspan="6">No shortlisted parameters. Select them in <a href="/research/spikescope/results">Strategy Results</a>.</td></tr>{% endfor %}
+  </tbody></table></div></details>
+  {% if batch.removed %}<details><summary>Removed from last publication · {{ batch.removed|length }}</summary><div class="snapshot-list" tabindex="0" role="region" aria-label="Removed parameters">{% for token in batch.removed %}<div>{{ token }}</div>{% endfor %}</div></details>{% endif %}
+  <p class="callout">The live methodology is <code>spikescope.daily-first-close-hit.v1</code>. Older research historical statistics are not represented as having been calculated with that rule. Publishing saves indicator inputs; run a live evaluation separately.</p>
+</article>
+<div class="research-grid notes-layout">
+  <article class="panel research-notes-panel">
+    <details id="research-notes"><summary>Research notes · {{ total }} annotations · filtered view</summary>
+    {% for item in annotations %}{% set token=item.parameter_token %}<div class="note-card"><div><a href="/research/spikescope/detail/{{ token }}"><strong>{{ item.symbol }}</strong> · W{{ item.window_days }} / T{{ item.target_return_pct }}% / H{{ item.forward_days }}d</a>{{ state_badge(item) }}{% if item.result_missing %}<span class="badge bad">Missing from current artifact</span>{% elif item.artifact_changed %}<span class="badge warn" title="Individual review history; confirmation reviews the current batch together">Artifact changed since review</span>{% endif %}</div><p>{{ item.note or 'No note text.' }}</p><div class="tag-list">{% for tag in item.tags %}<span>{{ tag }}</span>{% endfor %}</div><small>Individual review dataset {{ item.artifact_generated_at or 'not recorded' }} · updated <time datetime="{{ item.updated_at }}">{{ item.updated_at }}</time> · v{{ item.version }}</small><button class="edit-annotation" data-key="{{ token }}">Edit</button></div>{% else %}<p class="empty-inline">No research notes match these filters.</p>{% endfor %}{{ pagination(page,pages,total) }}
+    </details>
+  </article>
+  <div><article class="panel"><div class="panel-head"><h2>Saved snapshot history</h2></div>
+    <div class="version-history">{% for version in shortlist_status.versions %}<div><a href="/api/research/spikescope/shortlists/versions/{{ version.shortlist_version }}" target="_blank" rel="noopener"><code>{{ version.shortlist_version[:12] }}…</code></a><span>{{ version.parameter_count }} sets · {{ version.created_at }}{% if version.is_active %} · active{% endif %}</span>{% if version.artifact_saved %}<a href="/api/research/spikescope/shortlists/versions/{{ version.shortlist_version }}/artifact">Research dataset</a>{% endif %}{% if version.batch_review_saved %}<a href="/api/research/spikescope/shortlists/versions/{{ version.shortlist_version }}/review" target="_blank" rel="noopener">Batch review</a>{% endif %}</div>{% else %}<p class="empty-inline">No saved versions in this mode.</p>{% endfor %}</div>
+  </article><article class="panel saved-comparisons-panel"><div class="panel-head"><h2>Saved comparisons</h2></div>{% for item in saved_comparisons %}<div class="saved-comparison"><a href="/research/spikescope/compare?{% for key in item.parameter_keys %}key={{ key }}{% if not loop.last %}&amp;{% endif %}{% endfor %}">{{ item.name }}</a><span>{{ item.parameter_keys|length }} sets · v{{ item.version }}</span></div>{% else %}<p class="empty-inline">No saved comparisons.</p>{% endfor %}</article></div>
+</div>

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title description">
+  <title id="title">Hades</title>
+  <desc id="description">An abstract mint portal framing a descending ember on a deep teal field.</desc>
+  <rect x="3" y="3" width="58" height="58" rx="15" fill="#142f31" stroke="#82b7a6" stroke-width="2"/>
+  <path fill="#b4e9c4" d="M17 47V30c0-10.8 6.4-18 15-18s15 7.2 15 18v17h-8V30c0-6.2-2.8-10-7-10s-7 3.8-7 10v17Z"/>
+  <path fill="#ef7457" d="M32 51c-5.8-4.1-8-9.2-5.5-14.1 1.2-2.4 3.3-4.2 4.4-7.4 1.2 3.6 3.1 5 4.8 7.3 1.6 2.2 2.3 4.7 1.4 7.1-.7 2.3-2.5 4.7-5.1 7.1Z"/>
+  <path fill="#ffd0ad" d="M32 45.5c-1.9-1.6-2.5-3.4-1.6-5.1.5-.9 1.2-1.6 1.7-2.7.5 1.3 1.4 2 2 3 .9 1.6.1 3.3-2.1 4.8Z"/>
+</svg>

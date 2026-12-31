@@ -1,0 +1,26 @@
+{% extends "_shell.html" %}
+
+{% block title %}{{ title }} · Hades{% endblock %}
+{% block assets %}
+<script src="/static/signal_refresh.js" defer></script>
+<script src="/static/live_summary.js" defer></script>
+{% endblock %}
+{% block body_attributes %}data-view="{{ 'live-spikescope' if page_kind == 'spikescope' else 'live-summary' }}" data-mode="{{ mode }}" data-workspace="live" data-live-page="{{ page_kind }}" data-app-id="{{ application.app_id if application else '' }}"{% endblock %}
+{% block skip_label %}Skip to Live Trading summary{% endblock %}
+{% block navigation %}{{ sidebar_navigation('live', research_apps, '', live_apps, application.app_id if application else '', views, '', page_kind == 'summary') }}{% endblock %}
+{% block breadcrumb %}Portfolio <span>/</span> {{ 'Signals / ' ~ application.display_label if application else 'Signals' }}{% endblock %}
+{% block content %}
+<main id="content" class="live-summary-main">
+    <div class="page-heading live-summary-heading"><div><p class="eyebrow">LIVE TRADING · READ-ONLY INDICATORS</p><h1>{{ title if application else 'Signals' }}</h1><p class="subtitle">{% if application %}Application-level active-shortlist state and explicit evaluation controls.{% else %}Fresh, active-shortlist indicator results across every integrated live application.{% endif %}</p></div><div class="live-heading-actions">{% if application %}<a class="button-link" href="/live/summary">← Live Summary</a>{% endif %}<button class="icon-button" id="summary-reload" title="Reload stored summary; does not evaluate">↻ <span>Reload stored summary</span></button></div></div>
+    {% if application and application.app_id == 'dip' %}<div class="notice live-safety"><span class="notice-icon">i</span><div><strong>Completed-day Dip state</strong><span>A historical first-touch threshold entry is not an available current quote. 5m source coverage describes input health; each stored snapshot separately reports BUY, NO BUY, or UNAVAILABLE.</span></div></div>{% endif %}
+    {% if application %}<section class="live-app-identity" aria-label="{{ application.display_label }} identity"><div><span>Application</span><strong>{{ application.display_label }}</strong></div><div><span>Methodology</span><code>{{ application.methodology_version }}</code></div><div><span>Research shortlist</span><a href="{{ application.research_setup_href }}">Open Notes / Shortlist →</a></div></section>{% endif %}
+    <div class="refresh-line"><span id="summary-freshness">Stored summary generated {{ summary.generated_at.isoformat() }}</span><div><span>Expected completed UTC candle · {{ summary.expected_completed_candle_date }}</span><label class="poll-toggle"><input type="checkbox" id="summary-polling" checked> Read-only polling · 30s</label></div></div>
+    <div id="summary-error" class="error" role="alert" hidden></div>
+    <div id="live-feedback" class="sr-only" role="status" aria-live="polite"></div>
+    <section id="live-summary-section" aria-label="{{ title }} stored indicator summary" aria-busy="false">
+      {% include "live_summary_section.html" %}
+    </section>
+    <footer><span>Stored-candle indicators<span class="footer-sep">/</span>Explicit refresh only</span><span>No order placement · no automatic execution</span></footer>
+  </main>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+{% endblock %}

@@ -1,0 +1,110 @@
+{% extends "_shell.html" %}
+
+{% block title %}{{ portfolio_view|capitalize }} · Portfolio · Hades{% endblock %}
+{% block assets %}
+<link rel="stylesheet" href="/static/portfolio.css">
+<script src="/static/portfolio_poll_policy.js" defer></script>
+<script src="/static/portfolio.js" defer></script>
+{% endblock %}
+{% block body_attributes %}data-mode="{{ mode }}" data-page="{{ portfolio_view }}" data-lot-id="{{ portfolio_lot_id }}" data-basket-id="{{ portfolio_basket_id }}"{% endblock %}
+{% set main_id = 'portfolio-main' %}
+{% block skip_label %}Skip to portfolio content{% endblock %}
+{% block navigation %}{{ sidebar_navigation('live', research_apps, '', live_apps, '', views, '', portfolio_page=portfolio_view) }}{% endblock %}
+{% block breadcrumb %}Portfolio <span>/</span> {{ 'Position detail' if portfolio_view == 'lot' else 'Signal basket' if portfolio_view == 'basket' else portfolio_view|capitalize }}{% endblock %}
+{% block content %}
+<main id="portfolio-main" class="portfolio-shell">
+  <header><p class="muted">Simulation · {{ 'actual data' if mode == 'real' else 'demo' }}</p>
+    <h1 id="page-heading">{{ 'Portfolio overview' if portfolio_view == 'overview' else 'Position detail' if portfolio_view == 'lot' else 'Signal basket' if portfolio_view == 'basket' else portfolio_view|capitalize }}</h1>
+    {% if portfolio_view == 'overview' %}<p>Each signal allocates 100 USDT per asset. Fees are funded separately.</p>{% endif %}
+  </header>
+  <div class="portfolio-feedback" role="status" aria-live="polite"><p id="portfolio-feedback">Loading saved portfolio…</p><button id="portfolio-reload" type="button" hidden>Reload saved state</button></div>
+  <div id="portfolio-errors" role="alert" hidden></div>
+  <p id="portfolio-loaded-at" class="muted"></p>
+
+  {% if portfolio_view == 'overview' %}
+  <section class="portfolio-panel" aria-labelledby="overview-title">
+    <h2 id="overview-title">Current lifetime results</h2>
+    <p id="portfolio-scope">Whole saved portfolio.</p>
+    <dl id="portfolio-metrics" class="portfolio-metrics" aria-busy="true"></dl>
+    <p id="portfolio-overview-state"></p><h3 id="portfolio-attribution-title" hidden>By application</h3><ul id="portfolio-apps"></ul>
+  </section>
+  {% endif %}
+  {% if portfolio_view in ('overview','settings') %}
+  {% include "_portfolio_updater.html" %}
+  <section class="portfolio-panel" aria-labelledby="control-title">
+    <h2 id="control-title">Simulation controls <span id="portfolio-control-state"></span></h2>
+    <div class="portfolio-actions"><button type="button" data-command="start" disabled>Start</button><button type="button" data-command="pause" disabled>Pause capture</button><button type="button" data-command="resume" disabled>Resume capture</button><button type="button" data-command="stop" disabled>Stop simulation</button></div>
+    <p id="portfolio-control-help">Pause holds new capture while saved entries, exits and marks continue. Stop waits for owned work to finish or be interrupted; an acknowledgement is not proof of completed cleanup.</p>
+    <p id="portfolio-boundary">First Start saves its UTC date. Earlier data supplies warm-up.</p>
+  </section>
+  {% endif %}
+
+  {% if portfolio_view == 'overview' %}
+  <section class="portfolio-panel" aria-labelledby="overview-health-title"><h2 id="overview-health-title">Work and source health</h2>
+    <p id="portfolio-health">Reading saved source and work status…</p>
+    <p id="portfolio-trade-history">Reading completed-trade history status…</p><ul id="portfolio-issues"></ul>
+    <p><a href="/portfolio/positions">Review positions</a> · <a href="/portfolio/activity">Review activity</a> · <a href="/portfolio/settings">Review sources and backup status</a></p>
+  </section>
+  {% endif %}
+
+  {% if portfolio_view in ('positions','activity') %}
+  <section class="portfolio-panel" aria-labelledby="list-title">
+    <h2 id="list-title">{{ 'Independent asset lots' if portfolio_view == 'positions' else 'Saved transitions' }}</h2>
+    <p>{{ 'Signal date (UTC) selects a cohort. Each row shows its current lifetime result, including later entries and exits.' if portfolio_view == 'positions' else 'Processed date is the actual UTC transition date. Reference date is the original strategy date and may be absent.' }}</p>
+    <form id="portfolio-filters" class="portfolio-filters">
+      <label>Application <select name="app_id"><option value="">All applications</option>{% for key in simulation_app_ids %}<option value="{{ key }}">{{ research_apps[key].label }}</option>{% endfor %}</select></label>
+      <label>Symbol <input name="symbol" maxlength="40" autocomplete="off"></label>
+      {% if portfolio_view == 'positions' %}
+      <label>Position state <select name="position_state"><option value="">All states</option><option value="pending_entry">Pending entry</option><option value="open">Open</option><option value="closed">Closed</option><option value="unfilled">Completed without entry</option></select></label>
+      <label>Signal date from (UTC) <input type="date" name="from"></label><label>Signal date to (UTC) <input type="date" name="to"></label>
+      <label>Sort <select name="sort"><option value="signal_date_desc">Newest signal</option><option value="symbol_asc">Symbol</option><option value="next_due_asc">Next original due</option><option value="net_pnl_desc">Net P&amp;L</option></select></label>
+      {% else %}
+      <label>Kind <select name="kind"><option value="">All transitions</option><option>capture</option><option>fill</option><option>attempt</option><option>waiting</option><option>retry</option><option>recovery</option><option>control</option><option>settings</option><option>publication</option><option>completion</option></select></label>
+      <label>Date basis <select name="date_basis"><option value="processed">Processed UTC date</option><option value="reference">Original reference UTC date</option></select></label>
+      <label>From (UTC) <input type="date" name="from"></label><label>To (UTC) <input type="date" name="to"></label>
+      <label>Sort <select name="sort"><option value="processed_desc">Newest processed</option><option value="reference_desc">Newest reference</option></select></label>
+      {% endif %}
+      <button type="submit">Apply filters</button><button type="button" id="portfolio-clear">Clear filters</button>
+      <details class="portfolio-advanced"><summary>More filters</summary>
+        {% if portfolio_view == 'positions' %}
+        <label>Market <select name="market_type"><option value="">All markets</option><option value="spot">Spot</option><option value="perpetual">Perpetual</option></select></label>
+        <label>Price state <select name="price_state"><option value="">All prices</option><option value="current">Current</option><option value="stale">Last-known</option><option value="missing">Missing</option><option value="not_required">No open exposure</option></select></label>
+        <label>Parameter or symbol text <input name="q" maxlength="100"></label>
+        {% else %}<label>Attempt ID <input name="attempt_id" maxlength="32"></label>{% endif %}
+        <label>Basket ID <input name="basket_event_id" maxlength="64"></label><label>Lot ID <input name="lot_id" maxlength="64"></label>
+      </details>
+    </form>
+    <p id="portfolio-summary">Loading saved counts and totals…</p>
+    {% if portfolio_view == 'positions' %}
+    <div class="portfolio-table"><table><caption>Current saved lots · money in USDT · dates in UTC</caption><thead><tr><th scope="col" data-sort="symbol_asc">Asset / app / signal</th><th scope="col">State</th><th scope="col" class="secondary-col">Planned / executed entry</th><th scope="col" class="secondary-col">Remaining quantity / entry</th><th scope="col" class="secondary-col">Mark / date</th><th scope="col" data-sort="net_pnl_desc">Net result / coverage</th><th scope="col">Next step / detail</th></tr></thead><tbody id="portfolio-rows"></tbody></table></div>
+    {% else %}
+    <div class="portfolio-table"><table><caption>Durable simulation transitions · processed times in UTC+08</caption><thead><tr><th scope="col">Kind</th><th scope="col">Processed</th><th scope="col">Reference UTC</th><th scope="col">Scope</th><th scope="col">Message / cause</th></tr></thead><tbody id="portfolio-activity-rows"></tbody></table></div>
+    {% endif %}
+    <p id="portfolio-empty" hidden>No rows match these filters. <a href="{{ '/portfolio/positions' if portfolio_view == 'positions' else '/portfolio/activity' }}">Clear filters</a>.</p>
+    <div class="portfolio-actions"><button type="button" id="portfolio-previous" disabled>Previous page</button><span id="portfolio-pagination"></span><button type="button" id="portfolio-next" disabled>Next page</button></div>
+    <div class="portfolio-actions"><button type="button" data-export="csv" disabled>Export all matching CSV</button><button type="button" data-export="json" disabled>Export all matching JSON</button></div>
+  </section>
+  {% endif %}
+
+  {% if portfolio_view == 'lot' %}
+  <section id="portfolio-detail" class="portfolio-panel" aria-labelledby="detail-title"><h2 id="detail-title">Saved position</h2><dl id="portfolio-detail-values"></dl>
+    <p><a id="portfolio-basket-link" href="#">View signal basket</a> · <a id="portfolio-activity-link" href="#">Position activity</a></p>
+    <div class="portfolio-table"><table><caption>Original plan and leg dispositions</caption><thead><tr><th scope="col">Side / sequence</th><th scope="col">Original reference (UTC)</th><th scope="col">Allocation (USDT)</th><th scope="col">State</th></tr></thead><tbody id="portfolio-legs"></tbody></table></div>
+    <h3>Executed fills</h3><div id="portfolio-fills"></div><details><summary>Immutable plan, source and policy evidence</summary><pre id="portfolio-evidence"></pre></details>
+    <button type="button" data-export="json" disabled>Download lossless position JSON</button>
+  </section>
+  {% endif %}
+
+  {% if portfolio_view == 'basket' %}<section class="portfolio-panel" aria-labelledby="basket-title"><h2 id="basket-title">Signal basket</h2><p id="portfolio-basket-summary">Loading basket members…</p><a id="portfolio-members-link" href="#">View member positions</a></section>{% endif %}
+
+  {% if portfolio_view == 'settings' %}
+  <section class="portfolio-panel" aria-labelledby="settings-title"><h2 id="settings-title">Operation and sources</h2>
+    <form id="portfolio-settings"><label for="portfolio-timeout">Calculation timeout (seconds)</label><input id="portfolio-timeout" name="calculation_timeout_seconds" type="number" min="1" max="900" step="1" required value="600" aria-describedby="timeout-help"><button type="submit">Save timeout</button></form>
+    <p id="timeout-help">1–900 seconds. New admissions use the updated value; pending and running attempts retain their saved timeout.</p><p id="portfolio-settings-state"></p>
+    <details><summary>Fixed policy, cadence and saved sources</summary><p>100 USDT entry notional per asset and distinct signal (long buy or short sell), split among scheduled entries. Unlimited capital; 0.1% executed buy/sell fees funded separately; zero other costs. No editable economic or source-path controls.</p><ul id="portfolio-sources"></ul><p id="portfolio-cadence"></p></details>
+  </section>
+  <section class="portfolio-panel" aria-labelledby="backup-title"><h2 id="backup-title">SQLite backup</h2><p id="portfolio-backup">SQLite database only. Full Portfolio bundle creation and restoration are not supported.</p><p>Use the existing Back up database command in Legacy / Testing or <code>python launch.py backup --mode {{ mode }}</code> with the dashboard's prepared interpreter. The database copy does not include external Research or candle files.</p><button type="button" data-export="json" disabled>Download settings JSON</button></section>
+  <section class="portfolio-panel" aria-labelledby="extensions-title"><h2 id="extensions-title">Advanced availability</h2><p>Valid committed local data remains usable.</p><ul id="portfolio-extensions"></ul></section>
+  {% endif %}
+</main>
+{% endblock %}

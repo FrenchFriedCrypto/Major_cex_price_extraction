@@ -1,0 +1,54 @@
+{% extends "_shell.html" %}
+{% from "_shortlist_reset.html" import reset_dialog %}
+{% from "_overview_metrics.html" import overview_metrics %}
+{% from "_results_review.html" import research_status, results_actions %}
+{% macro value(number, suffix='', missing='Unavailable') %}{{ (('%.2f' if suffix in ['%', ' pp'] else '%.3f')|format(number)) ~ suffix if number is not none else missing }}{% endmacro %}
+{% macro pager(p) %}{% if p.pages > 1 %}<nav class="pagination" aria-label="Result pages"><span>Page {{ p.page }} of {{ p.pages }}</span><div>{% if p.page > 1 %}<a class="button-link" href="?{{ pager_filters|urlencode }}&page={{ p.page-1 }}">Previous</a>{% endif %}{% if p.page < p.pages %}<a class="button-link" href="?{{ pager_filters|urlencode }}&page={{ p.page+1 }}">Next</a>{% endif %}</div></nav>{% endif %}{% endmacro %}
+{% block title %}{{ title }} · Low Volatility · Hades{% endblock %}
+{% block assets %}
+{% if view == 'detail' %}
+<script src="/static/vendor/lightweight-charts-5.2.1.standalone.production.js" defer></script>
+{% endif %}
+<script src="/static/low_volatility.js" defer></script>
+<script src="/static/results_review.js" defer></script>
+{% endblock %}
+{% block body_attributes %}data-view="{{ view }}" data-mode="{{ mode }}" data-workspace="research" data-research-app="low-volatility" data-api-root="/api/research/low-volatility" data-parameter-token="{{ detail.summary.key.token if view == 'detail' and detail is defined else '' }}"{% endblock %}
+{% block skip_label %}Skip to Low Volatility{% endblock %}
+{% block navigation %}{{ sidebar_navigation('research', research_apps, 'low-volatility', live_apps, '', views, '', active_research_page='results' if view in ['detail', 'trade-viewer'] else view) }}{% endblock %}
+{% block breadcrumb %}Research <span>/</span> Low Volatility <span>/</span> {{ title }}{% endblock %}
+{% set research_tabs = true %}
+{% block tabs %}{{ research_app_navigation('Low Volatility', pages, 'results' if view=='detail' else view) }}{% endblock %}
+{% block content %}
+<main id="content" class="lv-main">
+    <div class="page-heading"><div><p class="eyebrow">LOW VOLATILITY · DAILY CANDLE RESEARCH</p><h1 id="lv-page-title" tabindex="-1">{{ title }}</h1><p class="subtitle">{% if view == 'overview' %}Sweep totals and the evaluated parameter grid.{% elif view == 'results' %}Screen every evaluated parameter identity, including zero-event results.{% elif view == 'detail' %}Stored and recalculated evidence for one exact parameter identity.{% elif view == 'compare' %}Compare selected identities, neighboring parameters, and symbols.{% elif view == 'trades' %}Inspect selected research events and their stored outcomes.{% else %}Review exact identities, notes and comparisons, then explicitly publish the whole shortlisted batch.{% endif %}</p></div>{% if view == 'detail' %}<a class="button-link" href="/research/low-volatility/results">← Strategy Results</a>{% endif %}</div>
+    {% if error %}
+      {% if view == 'overview' %}{{ overview_metrics() }}{% endif %}
+      <div class="empty error-state" role="alert"><h2>{{ error_title }}</h2><p>{{ error }}</p><p>{{ error_help }}</p></div>
+    {% elif view == 'overview' %}{% include 'low_volatility_sections/overview.html' %}
+    {% elif view == 'results' %}{% include 'low_volatility_sections/results.html' %}
+    {% elif view == 'detail' %}{% include 'low_volatility_sections/detail.html' %}
+    {% elif view == 'compare' %}{% include 'low_volatility_sections/compare.html' %}
+    {% elif view == 'trades' %}{% include 'low_volatility_sections/trades.html' %}
+    {% elif view == 'notes' %}{% include 'low_volatility_sections/notes.html' %}
+    {% endif %}
+    <footer><span>Low Volatility artifact · read-only<span class="footer-sep">/</span>SQLite review and shortlist state</span><span>Explicit publication · explicit live evaluation · no execution</span></footer>
+  </main>
+<div id="lv-message" role="status" aria-live="polite" hidden></div>
+<dialog id="lv-review-dialog" aria-labelledby="lv-review-title">
+  <form id="lv-review-form"><div class="dialog-head"><h2 id="lv-review-title">Review Low Volatility result</h2><button type="button" class="lv-close" aria-label="Close review dialog">×</button></div>
+    <p id="lv-review-key" class="mono"></p><p id="lv-review-artifact" class="small"></p>
+    <label>Research state<select name="state">{% for item in ['candidate','reviewing','shortlisted','rejected'] %}<option value="{{ item }}">{{ item|capitalize }}</option>{% endfor %}</select></label>
+    <label>Tags, comma separated<input name="tags" maxlength="840"></label>
+    <label>Research note<textarea name="note" rows="8" maxlength="10000"></textarea></label>
+    <p class="small">Shortlisted means selected for further research review. It does not publish or run a live strategy.</p>
+    <button type="submit" class="primary">Save review</button>
+  </form>
+</dialog>
+<dialog id="lv-comparison-dialog" aria-labelledby="lv-comparison-title"><form id="lv-comparison-form"><div class="dialog-head"><h2 id="lv-comparison-title">Save comparison</h2><button type="button" class="lv-comparison-close" aria-label="Close comparison dialog">×</button></div><label>Name<input name="name" maxlength="120" required></label><button type="submit" class="primary">Save comparison</button></form></dialog>
+{% if view == 'notes' %}
+<dialog id="lv-batch-dialog" aria-labelledby="lv-batch-title" aria-describedby="lv-batch-description"><form id="lv-batch-form"><div class="dialog-head"><h2 id="lv-batch-title">Confirm Low Volatility batch review</h2><button type="button" class="lv-batch-close" aria-label="Cancel batch review" autofocus>×</button></div><p id="lv-batch-description"></p><p id="lv-batch-provenance" class="small"></p><p>Confirmation reviews every displayed parameter against this source, saves the dataset and batch receipt, and activates a version. Previous versions remain available. Live evaluation is a separate action.</p><button type="submit" class="primary">Confirm review and publish snapshot</button></form></dialog>
+<dialog id="lv-missing-dialog" aria-labelledby="lv-missing-title" aria-describedby="lv-missing-description"><form id="lv-missing-form"><div class="dialog-head"><h2 id="lv-missing-title">Confirm missing-parameter cleanup</h2><button type="button" class="lv-missing-close" aria-label="Cancel missing-parameter cleanup" autofocus>×</button></div><p id="lv-missing-description"></p><p>Existing notes, other tags, review provenance and published snapshots are retained.</p><button type="submit" class="primary">Move missing parameters to Candidate</button></form></dialog>
+<dialog id="lv-deactivate-dialog" aria-labelledby="lv-deactivate-title" aria-describedby="lv-deactivate-description"><form id="lv-deactivate-form"><div class="dialog-head"><h2 id="lv-deactivate-title">Deactivate Low Volatility shortlist</h2><button type="button" class="lv-deactivate-close" aria-label="Cancel deactivation" autofocus>×</button></div><p id="lv-deactivate-description">Clear this mode’s active shortlist? Saved versions, research datasets and batch receipts remain available in history.</p><button type="submit" class="danger-button">Deactivate active shortlist</button></form></dialog>
+{% endif %}
+{% if view=='notes' %}{{ reset_dialog('Low Volatility', 'low-volatility') }}{% endif %}
+{% endblock %}

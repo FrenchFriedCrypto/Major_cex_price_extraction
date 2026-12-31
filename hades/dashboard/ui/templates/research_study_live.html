@@ -1,0 +1,19 @@
+{% extends "_shell.html" %}
+{% block title %}{{ app_label }} Signals · Hades{% endblock %}
+{% block assets %}<script src="/static/research_study.js" defer></script>{% endblock %}
+{% block body_attributes %}data-workspace="live" data-api-root="{{ api }}" data-active-job="{{ status.active_job.job_id if status.active_job else '' }}"{% endblock %}
+{% block navigation %}{{ sidebar_navigation('live',research_apps,'',live_apps,app_id,views,'') }}{% endblock %}
+{% block breadcrumb %}Signals <span>/</span> {{ app_label }}{% endblock %}
+{% block content %}<main id="content">
+  <div class="page-heading"><div><h1>{{ app_label }} — Signals</h1><p class="subtitle">Completed UTC candles · paper simulation only</p></div></div>
+  <p id="study-message" role="status" aria-live="polite"></p>
+  <section class="panel">
+    {% if status.active_shortlist_version %}<p>{{ status.active_shortlist_parameter_count }} published identities</p><button id="study-refresh" {{ 'disabled' if status.active_job else '' }}>Refresh signals</button>{% else %}<p>No active shortlist. <a href="{{ root }}/notes">Review and publish a selection.</a></p>{% endif %}
+    {% if status.active_job %}<p>{{ status.active_job.status }} · {{ status.active_job.job_id }}</p><button id="study-cancel" data-job="{{ status.active_job.job_id }}">Cancel refresh</button>{% endif %}
+    {% if status.latest_attempt %}<p>Latest attempt: {{ status.latest_attempt.status }} {{ status.latest_attempt.error or status.latest_attempt.not_promoted_reason or '' }}</p>{% if status.latest_attempt.snapshot_path %}<a href="{{ api }}/runs/{{ status.latest_attempt.job_id }}/snapshot">Read attempt evidence</a>{% endif %}{% endif %}
+  </section>
+  {% if snapshot %}<h2>Stored signal snapshot — {{ status.current_snapshot.evaluated_completed_candle_date }}</h2><p>{{ status.current_snapshot.freshness.state }} · {{ snapshot.completion_status }}{% if not status.current_snapshot.freshness.is_fresh %} · Historical only; not actionable{% endif %}</p>
+  <div class="table-wrap research-table" tabindex="0" role="region" aria-label="Stored signals"><table><thead><tr><th>Market / benchmark</th><th>Signal</th><th>Parameter</th><th>Explanation</th><th>Selected candidates</th></tr></thead><tbody>
+  {% for result in snapshot.results %}<tr><td>{{ result.parameter.symbol }}</td><td>{{ result.state }}</td><td>{{ result.parameter.parameter_id if result.parameter.parameter_id is defined else result.parameter.key|join(' · ') }}</td><td>{{ result.reason }}</td><td>{% if result.candidates is defined %}{% for c in result.candidates %}{{ c.symbol }} · {{ c.position_side }} · entry {{ c.entry_dates|join(', ') }} · exit {{ c.exit_date }}<br>{% else %}—{% endfor %}{% elif result.state=='BUY' %}{{ result.evidence.trigger_type }} · {{ result.evidence.historical_threshold_entry_price }} · exit {{ result.evidence.expected_forward_date }}{% else %}—{% endif %}</td></tr>{% endfor %}
+  </tbody></table></div>{% else %}<p>No valid current snapshot.</p>{% endif %}
+</main>{% endblock %}

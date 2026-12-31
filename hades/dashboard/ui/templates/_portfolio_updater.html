@@ -1,0 +1,18 @@
+<section id="portfolio-updater" class="portfolio-panel portfolio-updater" aria-labelledby="updater-title">
+  <div class="portfolio-updater-heading">
+    <h2 id="updater-title">Market data updater</h2>
+    <strong id="portfolio-updater-state" class="portfolio-updater-badge" data-state="loading" role="status">State: loading</strong>
+  </div>
+  <p id="portfolio-updater-current" aria-live="polite">Reading updater execution status…</p>
+  <p id="portfolio-updater-read" class="muted" role="status" hidden></p>
+  <div id="portfolio-updater-details" hidden>
+    <ul id="portfolio-updater-targets" class="portfolio-updater-targets" aria-label="Market updates"></ul>
+    <dl class="portfolio-updater-times">
+      <div><dt>Last attempted</dt><dd id="portfolio-updater-attempt">—</dd></div>
+      <div><dt>Last successful</dt><dd id="portfolio-updater-success">—</dd></div>
+      <div><dt>Next scheduled update</dt><dd id="portfolio-updater-next">—</dd></div>
+    </dl>
+    <p id="portfolio-updater-error" class="portfolio-updater-error" hidden></p>
+    <p class="muted portfolio-updater-note">Runs at service startup and daily at 08:10 Malaysia time when enabled. Execution status is separate from actual candle freshness.</p>
+  </div>
+</section>

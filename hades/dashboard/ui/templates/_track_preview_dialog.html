@@ -1,0 +1,11 @@
+<dialog id="track-preview-dialog" class="track-dialog" aria-labelledby="track-preview-title">
+  <div class="track-dialog-head"><h2 id="track-preview-title">Track stored result</h2><button type="button" id="track-preview-close" aria-label="Close Track preview">×</button></div>
+  <p id="track-preview-feedback" role="status" aria-live="polite"></p>
+  <div id="track-preview-content" aria-busy="false"></div>
+  <form id="track-preview-form" hidden>
+    <label>Title · optional<input name="title" maxlength="200" autocomplete="off" placeholder="Use suggested title"></label>
+    <label>Initial notes · optional<textarea name="notes" maxlength="4000" rows="3" placeholder="Context for this saved record"></textarea></label>
+    <button type="submit" class="primary" id="track-preview-save">Save tracked record</button>
+  </form>
+  <div id="track-preview-success" role="status" hidden></div>
+</dialog>

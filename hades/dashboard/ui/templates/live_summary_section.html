@@ -1,0 +1,60 @@
+{% macro signal_badge(app) -%}<span class="badge live-signal {{ app.signal_state }}" aria-label="Signal state: {{ app.signal_label }}">{{ app.signal_label }}</span>{%- endmacro %}
+{% macro operation_badge(app) -%}<span class="badge live-operation {{ app.operational_state }}" aria-label="Operational state: {{ app.operational_label }}">{{ app.operational_label }}</span>{%- endmacro %}
+{% macro app_card(app) -%}
+{% set side_aware = app.app_id.startswith('combined-twap') or app.app_id in ('spike-twap','vol-threshold','vol-threshold-directional','high-volatility-short','spike-price-short') %}
+{% set market_type = 'Futures' if side_aware else {'spikescope': 'Futures', 'low-volatility': 'Futures', 'dip': 'Futures', 'intraday-dip-spike-combined': 'Futures', 'crash-twap': 'Futures'}.get(app.app_id) %}
+<article class="live-app-card {{ 'needs-attention' if app.attention_required else '' }}" data-app-id="{{ app.app_id }}" data-active-job-id="{{ app.active_job.job_id if app.active_job else '' }}" data-latest-job-id="{{ app.latest_attempt.job_id if app.latest_attempt else '' }}" data-latest-job-status="{{ app.latest_attempt.status if app.latest_attempt else '' }}">
+  <header class="live-card-head"><div><p class="eyebrow">LIVE APPLICATION</p><h2>{{ app.display_label }}{% if market_type %} <span class="live-card-market">({{ market_type }})</span>{% endif %}</h2><p>{{ app.description }}</p></div><div class="live-card-badges">{{ signal_badge(app) }}{{ operation_badge(app) }}</div></header>
+  <div class="live-signal-summary"><div><span>Actionable {{ 'LONG' if side_aware else 'BUY' }} parameters</span><strong>{{ app.actionable_buy_parameter_count }}</strong></div><div><span>Actionable {{ 'LONG' if side_aware else 'BUY' }} markets</span><strong>{{ app.actionable_buy_market_count }}</strong></div>{% if side_aware %}<div><span>Actionable SHORT parameters</span><strong>{{ app.actionable_short_parameter_count }}</strong></div><div><span>Actionable SHORT markets</span><strong>{{ app.actionable_short_market_count }}</strong></div>{% endif %}<p>{{ app.signal_detail }}</p></div>
+  <details class="desk-more" data-expand-key="source-{{ app.app_id }}"><summary>Source and publication details</summary>
+  <dl class="live-card-facts">
+    <div><dt>Shortlist</dt><dd>{{ app.shortlisted_parameter_count }} parameters · {{ app.shortlisted_market_count }} markets</dd></div>
+    <div><dt>Unavailable now</dt><dd>{{ app.unavailable_parameter_count }}</dd></div>
+    <div><dt>Evaluated completed candle</dt><dd>{{ app.evaluated_completed_candle_date or 'Not evaluated' }}</dd></div>
+    <div><dt>Expected completed candle</dt><dd>{{ app.expected_completed_candle_date }}</dd></div>
+    <div><dt>Calculated</dt><dd>{% if app.calculated_at %}<time datetime="{{ app.calculated_at.isoformat() }}">{{ app.calculated_at.isoformat() }}</time>{% else %}Never{% endif %}</dd></div>
+    <div><dt>Freshness</dt><dd>{{ app.freshness_label }}</dd></div>
+    <div><dt>Active version</dt><dd>{% if app.active_shortlist_version %}<code title="{{ app.active_shortlist_version }}">{{ app.active_shortlist_version_short }}</code>{% else %}None{% endif %}</dd></div>
+    <div><dt>Raw stored counts</dt><dd>{{ app.raw_historical_counts.buy_parameter_count }} {{ 'LONG' if side_aware else 'BUY' }} · {% if side_aware %}{{ app.raw_historical_counts.short_parameter_count }} SHORT · {{ app.raw_historical_counts.no_buy_count }} NO SIGNAL{% else %}{{ app.raw_historical_counts.no_buy_count }} NO BUY{% endif %} · {{ app.raw_historical_counts.unavailable_count }} unavailable</dd></div>
+  </dl>
+  </details>
+  {% if not app.active_shortlist_exists %}<div class="live-setup-state"><strong>Setup required</strong><p>Publish an exact reviewed shortlist before requesting evaluation.</p><a href="{{ app.research_setup_href }}">Open Research {{ app.display_label }} Notes / Shortlist →</a></div>{% endif %}
+  {% if app.latest_attempt_warning %}<div class="live-attempt-warning" role="status"><strong>Latest attempt needs attention</strong><span>{{ app.latest_attempt_warning }}</span></div>{% endif %}
+  {% if app.active_job %}<div class="live-active-job" role="status"><strong>Job {{ app.active_job.status }}</strong><span class="mono">{{ app.active_job.job_id }}</span></div>{% endif %}
+  <div class="live-card-actions">
+    <a class="button-link" href="{{ app.application_href }}">Open {{ app.display_label }} →</a>
+    <button type="button" class="primary run-live-evaluation" data-refresh-endpoint="{{ app.refresh_endpoint }}" data-app-label="{{ app.display_label }}" {% if not app.can_refresh %}disabled aria-describedby="refresh-reason-{{ app.app_id }}"{% endif %}>Run live evaluation</button>
+    {% if app.active_job and app.active_job.status in ['pending','running'] %}<button type="button" class="danger-button cancel-live-evaluation" data-cancel-endpoint="/api/live/{{ app.app_id }}/runs/{{ app.active_job.job_id }}/cancel" data-job-id="{{ app.active_job.job_id }}">Cancel evaluation</button>{% endif %}
+  </div>
+  {% if not app.can_refresh %}<p class="live-refresh-reason" id="refresh-reason-{{ app.app_id }}">{{ app.refresh_unavailable_reason }}</p>{% endif %}
+</article>
+{%- endmacro %}
+
+<div class="live-summary-content" data-generated-at="{{ summary.generated_at.isoformat() }}">
+{% set candle_scope = applications[0].app_id if application_only and applications else 'spikescope' %}
+{% set candle_status = summary.candle_databases.get(candle_scope, summary.candle_database) %}
+{% if candle_status.warning_label %}
+  <div class="notice live-database-warning" role="alert" data-candle-database-warning data-database-state="{{ candle_status.state }}"><span class="notice-icon">!</span><div><strong>{{ applications[0].display_label if application_only and applications else 'SpikeScope' }} candle source: {{ candle_status.warning_label }}</strong><span>{{ candle_status.warning_detail }}</span></div></div>
+{% endif %}
+{% if application_only and candle_scope == 'dip' %}
+  <section class="table-card" aria-label="Dip 5-minute source coverage">
+    <div class="table-title"><h2>Dip 5m source coverage</h2><span>Required completed UTC day {{ candle_status.expected_candle_date }}</span></div>
+    <p class="small">Candle root: <code>{{ candle_status.source_root }}</code>. This checks the active Dip symbols for 288 aligned 5m bars per completed UTC day; it does not evaluate indicator events.</p>
+    <p class="small">{{ candle_status.complete_market_count or 0 }} complete · {{ candle_status.partial_market_count or 0 }} partial · {{ candle_status.stale_market_count or 0 }} stale · {{ candle_status.absent_market_count or 0 }} absent of {{ candle_status.required_market_count or 0 }} active markets.</p>
+    {% if candle_status.symbol_coverage %}<div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Coverage</th><th>Bars on required day</th><th>Last stored 5m open</th></tr></thead><tbody>{% for row in candle_status.symbol_coverage %}<tr><td>{{ row.symbol }}</td><td>{{ row.state }}</td><td>{{ row.observed_bars }} / 288</td><td>{{ row.last_open_time or 'None' }}</td></tr>{% endfor %}</tbody></table></div>{% endif %}
+    {% if candle_status.omitted_symbol_count %}<p class="small">{{ candle_status.omitted_symbol_count }} additional incomplete markets are omitted from this bounded display.</p>{% endif %}
+  </section>
+{% endif %}
+{% if not application_only %}
+  <section class="live-headline" aria-labelledby="live-headline-title"><p class="eyebrow">CURRENT ACTIONABLE INDICATOR STATE</p><h2 id="live-headline-title">{{ summary.headline }}</h2><p>Only fresh snapshots for active shortlist versions contribute. Expected completed UTC candle: <strong>{{ summary.expected_completed_candle_date }}</strong>.</p></section>
+  <section class="metrics live-summary-metrics" aria-label="Live application summary counts"><div class="metric"><span>Configured applications</span><strong>{{ summary.configured_application_count }}</strong><p>of {{ summary.registered_application_count }} registered</p></div><div class="metric"><span>Fresh applications</span><strong>{{ summary.fresh_application_count }}</strong><p>Active version and expected candle</p></div><div class="metric"><span>Applications needing attention</span><strong>{{ summary.attention_application_count }}</strong><p>Setup, stale, unavailable or failed</p></div><div class="metric"><span>Unavailable parameters now</span><strong>{{ summary.current_unavailable_parameter_count }}</strong><p>From fresh current snapshots only</p></div></section>
+{% endif %}
+  <section class="live-app-grid" aria-label="Registered live applications">
+  {% for app in applications %}{{ app_card(app) }}{% else %}<div class="empty"><span>◫</span><h3>No live applications registered</h3><p>Only applications with an implemented live-output contract and summary provider appear here.</p></div>{% endfor %}
+  </section>
+{% if application_only and candle_scope == 'dip' %}
+  <section class="table-card" aria-label="Recent Dip live jobs"><div class="table-title"><h2>Recent Dip evaluations</h2><a href="/api/live/dip/history">Browse paginated job history →</a></div>
+    {% if dip_history %}<div class="table-wrap"><table><thead><tr><th>Requested</th><th>Job</th><th>Status</th><th>Publication</th><th>Snapshot</th></tr></thead><tbody>{% for job in dip_history %}<tr><td>{{ job.requested_at.isoformat() }}</td><td><code>{{ job.job_id }}</code></td><td>{{ job.status }}</td><td>{{ 'Promoted' if job.promoted_as_current else job.not_promoted_reason or 'Pending' }}</td><td>{% if job.snapshot_path %}<a href="/api/live/dip/runs/{{ job.job_id }}/snapshot">Read stored snapshot</a>{% else %}None{% endif %}</td></tr>{% endfor %}</tbody></table></div>{% else %}<p class="empty-inline">No Dip live evaluations have been requested.</p>{% endif %}
+  </section>
+{% endif %}
+</div>

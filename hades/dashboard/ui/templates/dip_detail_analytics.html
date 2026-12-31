@@ -1,0 +1,31 @@
+{% set intraday_app_id = intraday_app_id|default('dip') %}
+{% set intraday_label = intraday_label|default('Dip') %}
+<section class="table-card" aria-labelledby="dip-reconciliation-title">
+  <div class="table-title"><h2 id="dip-reconciliation-title">Stored and independently recalculated outcomes</h2></div>
+  <p class="small">All values below use the full population of {{ item.closed_count }} closed selected trades. A win means a strictly positive gross return. Standard deviation is a sample statistic and is unavailable below two trades.</p>
+  {% if item.low_sample %}<p class="dip-stale">Low sample: fewer than ten completed outcomes.</p>{% endif %}
+  {% if payload.discrepancies %}<p class="dip-stale" role="alert">Stored values differ from recalculation: {{ payload.discrepancies|join(', ') }}.</p>{% else %}<p>Stored values reconcile with closed canonical trades.</p>{% endif %}
+  <div class="table-wrap research-table"><table><thead><tr><th>Measure</th><th>Stored</th><th>Recalculated</th></tr></thead><tbody>
+  {% for field,label in [('closed_count','Closed trades'),('mean_return_pct','Mean return %'),('median_return_pct','Median return %'),('min_return_pct','Worst return %'),('max_return_pct','Best return %'),('return_stddev_pct','Sample std. deviation %'),('win_rate_pct','Win rate %'),('total_spent_closed_usdt','Spent USDT'),('total_sale_proceeds_usdt','Sale proceeds USDT'),('gross_pnl_usdt','Gross P&L USDT'),('gross_return_on_spent_capital_pct','Gross return on spent capital %')] %}
+  <tr><th scope="row">{{ label }}</th><td>{{ shown(item[field]) }}</td><td>{{ shown(payload.recalculated[field]) }}</td></tr>
+  {% endfor %}</tbody></table></div>
+  {% if payload.coverage %}<p class="small">Source coverage: {{ payload.coverage.coverage_status }} · {{ payload.coverage.raw_bar_count }} raw bars · {{ payload.coverage.complete_day_count }} complete and {{ payload.coverage.incomplete_day_count }} incomplete days · cutoff {{ payload.coverage.source_cutoff_utc }}.</p>{% endif %}
+</section>
+<section class="table-card" aria-labelledby="dip-sequence-title">
+  <div class="table-title"><h2 id="dip-sequence-title">Completed trade sequence</h2></div>
+  <p class="small">{{ payload.analytics.sequence_note }} Trailing mean uses up to ten trades and ramps from one through ten. {% if payload.analytics.downsampled %}Charts show {{ payload.analytics.displayed_points }} of {{ payload.analytics.total_points }} points at a deterministic stride of {{ payload.analytics.sample_stride }}; calculations and distribution use every closed trade.{% else %}All {{ payload.analytics.total_points }} closed trades are plotted.{% endif %}</p>
+  {% if payload.analytics.curve_unavailable_from %}<p class="dip-stale">Compounded curve is unavailable from trade {{ payload.analytics.curve_unavailable_from }} because the gross return produced a nonfinite or negative factor.</p>{% endif %}
+  <label class="dip-chart-selector">Chart measure<select data-dip-chart-select aria-controls="dip-detail-charts">{% for metric,label in chart_metrics.items() %}<option value="{{ metric }}">{{ label }}</option>{% endfor %}</select></label>
+  <div id="dip-detail-charts">
+  {% for metric,label in chart_metrics.items() %}<figure class="dip-chart-panel" data-chart-metric="{{ metric }}" {% if not loop.first %}hidden{% endif %}><svg class="research-chart" viewBox="0 0 720 190" role="img" aria-label="{{ label }} across {{ payload.analytics.total_points }} closed trades"><line x1="24" y1="168" x2="696" y2="168" stroke="currentColor" opacity=".35"/><polyline points="{{ payload.chart_paths[metric] }}" fill="none" stroke="currentColor" stroke-width="2"/>{% if payload.analytics.total_points==1 and payload.chart_paths[metric] %}<circle cx="24" cy="96" r="4" fill="currentColor"/>{% endif %}</svg><figcaption>{{ label }} · full-population range {{ shown(payload.analytics.bounds[metric][0]) }} to {{ shown(payload.analytics.bounds[metric][1]) }} · chronological event number on horizontal axis.</figcaption></figure>{% endfor %}
+  </div>
+  {% if not item.closed_count %}<div class="empty-inline">No completed trade outcome is available for a timeline.</div>{% endif %}
+</section>
+<section class="table-card"><div class="table-title"><h2>Full-population return distribution</h2><span>{{ item.closed_count }} closed trades</span></div>
+  {% if payload.analytics.distribution %}<div class="table-wrap research-table"><table><thead><tr><th>Gross return interval</th><th>Closed trades</th></tr></thead><tbody>{% for bin in payload.analytics.distribution %}<tr><td>{{ bin.low|round(4) }}%{% if bin.low != bin.high %} to {{ bin.high|round(4) }}%{% endif %}</td><td>{{ bin.count }}</td></tr>{% endfor %}</tbody></table></div>{% else %}<div class="empty-inline">No completed returns to distribute.</div>{% endif %}
+</section>
+<section class="table-card"><div class="table-title"><h2>Best, worst, and recent completed trades</h2></div><div class="dip-example-grid">
+  {% for group,label in [('best','Best'),('worst','Worst'),('recent','Most recent')] %}<div><h3>{{ label }}</h3>{% for trade in payload.examples[group] %}<p><a href="/research/{{ intraday_app_id }}/trade-viewer/{{ item.key.token|urlencode }}#trade-{{ trade.parameter_trade_id|urlencode }}">{{ trade.entry_date }} · {{ trade.gross_return_pct|round(4) }}%</a><span class="subline"><code>{{ trade.parameter_trade_id }}</code> · {{ trade.gross_pnl }} USDT</span></p>{% else %}<p>No completed trades.</p>{% endfor %}</div>{% endfor %}
+  </div></section>
+{% set linked_decisions=decision_page.rows|selectattr('parameter_trade_id')|list %}
+{% if linked_decisions %}<p class="small">Selected candidates on this audit page: {% for decision in linked_decisions %}<a href="/research/{{ intraday_app_id }}/trade-viewer/{{ item.key.token|urlencode }}#trade-{{ decision.parameter_trade_id|urlencode }}">{{ decision.event_id }}</a>{% if not loop.last %} · {% endif %}{% endfor %}. Suppressed candidates have no canonical trade.</p>{% endif %}

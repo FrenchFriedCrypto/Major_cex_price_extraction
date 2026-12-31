@@ -1,0 +1,28 @@
+{% extends "_shell.html" %}
+
+{% block title %}Crash TWAP Live · Hades{% endblock %}
+{% block assets %}
+<link rel="stylesheet" href="/static/live_crash_twap.css">
+<link rel="stylesheet" href="/static/tracker_flow.css">
+<script src="/static/live_historical_performance.js" defer></script>
+<script src="/static/tracker_flow.js" defer></script>
+<script src="/static/signal_refresh.js" defer></script>
+<script src="/static/live_crash_twap.js" defer></script>
+<script src="/static/live_heading_freshness.js" defer></script>
+{% endblock %}
+{% block body_attributes %}data-view="live-crash-twap" data-mode="{{ mode }}" data-workspace="live"{% endblock %}
+{% block skip_label %}Skip to Crash TWAP live indicators{% endblock %}
+{% block navigation %}{{ sidebar_navigation('live', research_apps, '', live_apps, 'crash-twap', views, '', false) }}{% endblock %}
+{% block breadcrumb %}Portfolio <span>/</span> Signals <span>/</span> Crash TWAP{% endblock %}
+{% block content %}
+<main id="content" class="spikescope-live-main">
+    <div class="page-heading spikescope-heading live-app-heading"><div><p class="eyebrow">LIVE APPLICATION · COMPLETED UTC DAILY CANDLES</p><div class="live-app-title-row"><h1>Crash TWAP</h1><span id="live-heading-freshness" class="badge spikescope-state {{ live_view.freshness_state }}" aria-label="Freshness state: {{ live_view.application.freshness_label }}">{{ live_view.application.freshness_label }}</span></div><p class="subtitle">Frozen research shortlist · next-open-slice decision policy.</p></div><div class="live-heading-actions"><a class="button-link" href="/live/summary">← Live Summary</a><button class="icon-button" id="crash-reload" title="Reload stored view; does not evaluate">↻ <span>Reload stored view</span></button></div></div>
+    <div class="refresh-line"><span id="crash-freshness">Stored view generated {{ live_view.generated_at.isoformat() }}</span><div><span>Display time · Asia/Kuala_Lumpur (UTC+08:00)</span><label class="poll-toggle"><input type="checkbox" id="crash-polling" checked> Read-only polling · 30s</label></div></div>
+    <div id="crash-error" class="error" role="alert" hidden></div>
+    <div id="crash-feedback" class="sr-only" role="status" aria-live="polite"></div>
+    <section id="crash-section" data-live-freshness-section aria-label="Crash TWAP stored live indicator view" aria-busy="false">{% include "live_crash_twap_section.html" %}</section>
+    <footer><span>Frozen active-shortlist scope <span class="footer-sep">/</span> Completed UTC 1d evidence</span><span>No orders · no automatic execution</span></footer>
+  </main>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+{% include "_track_preview_dialog.html" %}
+{% endblock %}

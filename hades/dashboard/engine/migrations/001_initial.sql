@@ -1,0 +1,18 @@
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE strategies(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+CREATE TABLE configs(id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, strategy_id TEXT NOT NULL REFERENCES strategies(id), version INTEGER NOT NULL, hash TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(instance_id,version));
+CREATE TABLE instances(id TEXT PRIMARY KEY, strategy_id TEXT NOT NULL REFERENCES strategies(id), active_config TEXT NOT NULL REFERENCES configs(id));
+CREATE TABLE runs(id TEXT PRIMARY KEY, instance_id TEXT NOT NULL REFERENCES instances(id), config_id TEXT NOT NULL REFERENCES configs(id), request_key TEXT NOT NULL UNIQUE, status TEXT NOT NULL CHECK(status IN ('pending','running','completed','failed','cancelled','interrupted')), requested_at TEXT NOT NULL, body TEXT NOT NULL);
+CREATE UNIQUE INDEX one_active_request_per_instance ON runs(instance_id) WHERE status IN ('pending','running');
+CREATE INDEX runs_history ON runs(requested_at DESC);
+CREATE TABLE signals(id TEXT PRIMARY KEY, instance_id TEXT NOT NULL REFERENCES instances(id), config_id TEXT NOT NULL REFERENCES configs(id), run_id TEXT NOT NULL REFERENCES runs(id), scope_key TEXT NOT NULL, body TEXT NOT NULL);
+CREATE INDEX signals_config_scope ON signals(config_id,scope_key);
+CREATE TABLE run_signals(run_id TEXT NOT NULL REFERENCES runs(id), signal_id TEXT NOT NULL REFERENCES signals(id), PRIMARY KEY(run_id,signal_id));
+CREATE TABLE evaluations(instance_id TEXT NOT NULL REFERENCES instances(id), config_id TEXT NOT NULL REFERENCES configs(id), scope_key TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id), outcome TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(instance_id,config_id,scope_key));
+CREATE TABLE current_signals(instance_id TEXT NOT NULL REFERENCES instances(id), config_id TEXT NOT NULL REFERENCES configs(id), scope_key TEXT NOT NULL, signal_id TEXT NOT NULL REFERENCES signals(id), PRIMARY KEY(instance_id,config_id,scope_key,signal_id));
+CREATE TABLE actions(id TEXT PRIMARY KEY, instance_id TEXT NOT NULL REFERENCES instances(id), body TEXT NOT NULL);
+CREATE TABLE action_signals(action_id TEXT NOT NULL REFERENCES actions(id), signal_id TEXT NOT NULL REFERENCES signals(id), PRIMARY KEY(action_id,signal_id));
+CREATE TABLE audit(id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL, created_at TEXT NOT NULL, body TEXT NOT NULL);
+CREATE INDEX audit_history ON audit(created_at DESC,kind);
+CREATE TABLE fills(id TEXT PRIMARY KEY, corrects_id TEXT UNIQUE REFERENCES fills(id), instrument_key TEXT NOT NULL, body TEXT NOT NULL);
+CREATE TABLE openings(instrument_key TEXT PRIMARY KEY, body TEXT NOT NULL);

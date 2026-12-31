@@ -1,0 +1,21 @@
+{% from "_number_format.html" import grouped_number %}
+{% from "_overview_metrics.html" import overview_metrics %}
+{{ overview_metrics(metadata.parameter_result_count, metadata.parameter_trade_count, metadata.symbols_successful,
+    'Includes zero-event results',
+    grouped_number(metadata.closed_trade_count) ~ ' closed · ' ~ grouped_number(metadata.open_trade_count) ~ ' open',
+    grouped_number(metadata.symbols_requested) ~ ' requested · ' ~ grouped_number(metadata.symbols_skipped) ~ ' skipped · ' ~ grouped_number(metadata.symbols_failed) ~ ' failed') }}
+{% if metadata.parameter_result_count == 0 %}<div class="empty lv-inline-empty"><h2>Valid artifact, no evaluated parameter results</h2><p>The artifact is complete, but its evaluated grid contains no result rows.</p></div>{% endif %}
+<div class="research-grid lv-grid">
+  <section class="panel"><div class="panel-head"><h2>Parameter grid</h2></div>
+    <dl class="data-list">
+      <div><dt>Volatility windows requested</dt><dd>{% for value in grid.volatility_window_days_requested %}{{ grouped_number(value) }}{% if not loop.last %}, {% endif %}{% endfor %}</dd></div>
+      <div><dt>Volatility windows evaluated</dt><dd>{% for value in grid.volatility_window_days_evaluated %}{{ grouped_number(value) }}{% if not loop.last %}, {% endif %}{% else %}None{% endfor %}</dd></div>
+      <div><dt>Thresholds requested (%)</dt><dd>{% for value in grid.percentile_threshold_pct_requested %}{{ grouped_number(value) }}{% if not loop.last %}, {% endif %}{% endfor %}</dd></div>
+      <div><dt>Thresholds evaluated (%)</dt><dd>{% for value in grid.percentile_threshold_pct_evaluated %}{{ grouped_number(value) }}{% if not loop.last %}, {% endif %}{% else %}None{% endfor %}</dd></div>
+      <div><dt>Minimum prior windows</dt><dd>{{ grouped_number(grid.minimum_prior_history_windows) }}</dd></div>
+      <div><dt>Forward horizons (days)</dt><dd>{% for value in grid.forward_horizon_days %}{{ grouped_number(value) }}{% if not loop.last %}, {% endif %}{% endfor %}</dd></div>
+    </dl>
+    <p class="small">{{ metadata.algorithm_rule }} {{ metadata.overlap_rule }}</p>
+  </section>
+</div>
+<p class="small">Artifact generated · {{ utc(metadata.generated_at_utc) }}</p>

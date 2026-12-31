@@ -1,0 +1,31 @@
+{% extends "_shell.html" %}
+
+{% block title %}{{ title }} · Hades{% endblock %}
+{% block assets %}
+<link rel="stylesheet" href="/static/tracker_configuration.css">
+<script src="/static/tracker_configuration.js" defer></script>
+{% endblock %}
+{% block body_attributes %}data-view="tracker-configuration" data-mode="{{ mode }}" data-workspace="live"{% endblock %}
+{% block skip_label %}Skip to tracker configuration{% endblock %}
+{% block navigation %}{{ sidebar_navigation('live', research_apps, '', live_apps, '', views, 'track/configuration') }}{% endblock %}
+{% block breadcrumb %}Portfolio <span>/</span> Tracker / Configuration{% endblock %}
+{% block content %}
+<main id="content" class="tracker-main">
+    <div class="page-heading"><div><p class="eyebrow">LIVE TRADING · TRACKER</p><h1>Tracker Configuration</h1><p class="subtitle">Set the buy notional independently for each live application. Amounts remain unconfigured until saved.</p></div></div>
+    <div class="notice"><span class="notice-icon">i</span><div><strong id="notional-basis">Amount for each scheduled buy of each instrument</strong><span>100 USDT × 4 instruments × 3 buys each = 1,200 USDT. This amount is never split between instruments or scheduled buys. For futures, it is position notional, not margin. Later tracked records will retain their saved values when this setting changes.</span></div></div>
+    <section class="tracker-settings" aria-label="Tracker buy notional by application">
+      <div class="tracker-settings-head" aria-hidden="true"><span>Application</span><span>Buy notional</span><span>Currency</span><span>Last updated</span><span></span></div>
+      {% for setting in tracker_settings %}
+      <form class="tracker-setting" data-application-id="{{ setting.application_id }}" data-version="{{ setting.version }}" novalidate>
+        <div class="tracker-application"><strong>{{ setting.application_name }}</strong><span>Per instrument · per scheduled buy</span></div>
+        <div class="tracker-field"><label for="notional-{{ setting.application_id }}">{{ setting.application_name }} buy notional</label><input id="notional-{{ setting.application_id }}" name="buy_notional" type="text" inputmode="decimal" autocomplete="off" maxlength="100" value="{{ setting.buy_notional or '' }}" placeholder="Unconfigured" aria-describedby="notional-basis error-{{ setting.application_id }}"></div>
+        <div class="tracker-currency"><span class="tracker-mobile-label">Currency</span><strong>{{ setting.currency }}</strong></div>
+        <div class="tracker-updated"><span class="tracker-mobile-label">Last updated</span><span class="tracker-updated-value">{% if setting.updated_at %}<time datetime="{{ setting.updated_at }}">{{ setting.updated_at }}</time>{% else %}Not configured{% endif %}</span></div>
+        <button class="primary" type="submit" aria-label="Save {{ setting.application_name }} buy notional">Save</button>
+        <p id="error-{{ setting.application_id }}" class="tracker-feedback" role="status" aria-live="polite"></p>
+      </form>
+      {% endfor %}
+    </section>
+    <footer><span>Tracker settings are separate from demo strategy configurations.</span><span>Local records only · no orders placed</span></footer>
+  </main>
+{% endblock %}

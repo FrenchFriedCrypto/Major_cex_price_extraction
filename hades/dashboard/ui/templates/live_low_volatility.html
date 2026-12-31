@@ -1,0 +1,26 @@
+{% extends "_shell.html" %}
+
+{% block title %}Low Volatility · Hades{% endblock %}
+{% block assets %}
+<link rel="stylesheet" href="/static/tracker_flow.css">
+<script src="/static/live_historical_performance.js" defer></script>
+<script src="/static/tracker_flow.js" defer></script>
+<script src="/static/signal_refresh.js" defer></script>
+<script src="/static/live_low_volatility.js" defer></script>
+{% endblock %}
+{% block body_attributes %}data-view="live-low-volatility" data-mode="{{ mode }}" data-workspace="live"{% endblock %}
+{% block skip_label %}Skip to Low Volatility live indicators{% endblock %}
+{% block navigation %}{{ sidebar_navigation('live', research_apps, '', live_apps, 'low-volatility', views, '', false) }}{% endblock %}
+{% block breadcrumb %}Portfolio <span>/</span> Signals <span>/</span> Low Volatility{% endblock %}
+{% block content %}
+<main id="content" class="spikescope-live-main low-volatility-live-main">
+    <div class="page-heading spikescope-heading low-volatility-heading"><div><p class="eyebrow">LIVE APPLICATION · PAST-ONLY VOLATILITY PERCENTILE</p><div class="low-volatility-title-row"><h1>Low Volatility</h1><span id="low-volatility-heading-freshness" class="badge spikescope-state {{ live_view.freshness_state }}" aria-label="Freshness state: {{ live_view.application.freshness_label }}">{{ live_view.application.freshness_label }}</span></div><p class="subtitle"><code>{{ live_view.application.methodology_version }}</code> · exact published window, prior-history minimum, threshold, and forward-horizon identities.</p></div><div class="live-heading-actions"><a class="button-link" href="/live/summary">← Live Summary</a><button class="icon-button" id="low-volatility-reload" title="Reload stored view; does not evaluate">↻ <span>Reload stored view</span></button></div></div>
+    <div class="refresh-line"><span id="low-volatility-freshness">Stored view generated {{ live_view.generated_at.isoformat() }}</span><div><span>Display time · Asia/Kuala_Lumpur (UTC+08:00)</span><label class="poll-toggle"><input type="checkbox" id="low-volatility-polling" checked> Read-only polling · 30s</label></div></div>
+    <div id="low-volatility-error" class="error" role="alert" hidden></div>
+    <div id="low-volatility-feedback" class="sr-only" role="status" aria-live="polite"></div>
+    <section id="low-volatility-section" aria-label="Low Volatility stored live indicator view" aria-busy="false">{% include "live_low_volatility_section.html" %}</section>
+    <footer><span>Active-shortlist scope only<span class="footer-sep">/</span>Local Futures 1d candle evidence</span><span>No orders · no automatic execution</span></footer>
+  </main>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+{% include "_track_preview_dialog.html" %}
+{% endblock %}

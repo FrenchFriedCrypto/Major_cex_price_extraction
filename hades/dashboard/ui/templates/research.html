@@ -1,0 +1,43 @@
+{% extends "_shell.html" %}
+{% from "_shortlist_reset.html" import reset_dialog %}
+{% from "_result_minimums.html" import result_minimums %}
+{% block title %}{{ title }} · SpikeScope · Hades{% endblock %}
+{% block assets %}
+<script src="/static/vendor/htmx.min.js" defer></script>
+<script src="/static/research.js" defer></script>
+{% endblock %}
+{% block body_attributes %}data-view="{{ view }}" data-mode="{{ mode }}" data-workspace="research"
+      data-research-app="spikescope" data-api-root="/api/research/spikescope"
+      data-methodology-version="spike-price-sweep" data-detail-token="{{ detail_token }}"{% endblock %}
+{% block skip_label %}Skip to research workspace{% endblock %}
+{% block navigation %}{{ sidebar_navigation('research', research_apps, 'spikescope', live_apps, '', views, '', active_research_page='results' if view in ['detail', 'trade-viewer'] else view) }}{% endblock %}
+{% block breadcrumb %}Research <span>/</span> SpikeScope <span>/</span> {% if view=='detail' %}Strategy Results <span>/</span> Parameter Detail{% else %}{{ title }}{% endif %}{% endblock %}
+{% set research_tabs = true %}
+{% block tabs %}{{ research_app_navigation('SpikeScope', spikescope_pages, 'results' if view=='detail' else view) }}{% endblock %}
+{% block content %}
+<main id="content">
+    <div class="page-heading"><div><p class="eyebrow">SPIKESCOPE · SANDBOX</p><h1>{{ title }}</h1>{% if view != 'overview' %}<p class="subtitle">{% if view=='results' %}One qualifying research result per symbol and parameter identity; review before any separate validation workflow.{% elif view=='compare' %}Compare up to six parameter sets without collapsing symbols into an opaque score.{% elif view=='trades' %}Inspect stored qualifying trades. Open rows have no realized outcome.{% elif view=='notes' %}Your review states, tags, notes and saved comparisons.{% else %}Stored and recalculated evidence for one qualifying research result.{% endif %}</p>{% endif %}</div>{% if view=='detail' %}<a class="button-link" href="/research/spikescope/results">← Strategy Results</a>{% else %}<button class="icon-button" id="refresh" title="Refresh read-only research queries">↻ <span>Refresh</span></button>{% endif %}</div>
+    {% if view in ['results','trades','notes'] %}<section class="filterbar research-filters" aria-label="Research filters">
+      {% if view=='results' %}{{ result_minimums(mean='min_stored_mean', attribute='id') }}{% endif %}
+      <label class="search">{% if view in ['results','trades'] %}Symbol{% endif %}<input id="q" type="search" placeholder="Search symbol{% if view=='notes' %} or notes{% endif %}…" aria-label="Search symbol{% if view=='notes' %} or notes{% endif %}" maxlength="200"></label>
+      {% if view in ['results','trades'] %}
+      <label>Window<select id="windows"><option value="">All</option>{% for item in options.windows or [] %}<option value="{{ item }}">{{ item }}d</option>{% endfor %}</select></label>
+      <label>Target<select id="targets"><option value="">All</option>{% for item in options.targets or [] %}<option value="{{ item }}">{{ '%.2f'|format(item) }}%</option>{% endfor %}</select></label>
+      <label>Horizon<select id="forwards"><option value="">All</option>{% for item in options.forwards or [] %}<option value="{{ item }}">{{ item }}d</option>{% endfor %}</select></label>{% endif %}
+      {% if view=='trades' %}<label>Status<select id="status"><option value="">All</option><option value="closed">Closed</option><option value="open">Open</option></select></label><label>Entry from<input id="entry_from" type="date"></label><label>Entry to<input id="entry_to" type="date"></label><label>Exit from<input id="exit_from" type="date"></label><label>Exit to<input id="exit_to" type="date"></label><label>Return min %<input id="return_min" type="number" step="any"></label><label>Return max %<input id="return_max" type="number" step="any"></label><label>Exit reason<select id="exit_reason"><option value="">All</option>{% for item in options.exit_reasons or [] %}<option>{{ item }}</option>{% endfor %}</select></label><label class="check-label"><input id="shortlisted" type="checkbox" value="true"> Shortlisted parents only</label>{% endif %}
+      {% if view in ['results','notes'] %}<label>Research state<select id="review_state"><option value="">All</option><option value="candidate">Candidate</option><option value="reviewing">Reviewing</option><option value="shortlisted">Shortlisted</option><option value="rejected">Rejected</option></select></label>{% endif %}
+      {% if view=='notes' %}<label>Tag<input id="tag" maxlength="40" placeholder="Exact tag"></label>{% endif %}
+      {% if view=='results' %}<button type="button" id="reset-result-filters">Reset filters</button>{% endif %}
+    </section>{% endif %}
+    {% if view=='compare' %}<section class="compare-toolbar"><span><strong id="compare-count">0</strong> / 6 parameter sets selected</span><button id="clear-comparison" class="text-button">Clear selection</button><button id="save-comparison" class="text-button">Save comparison</button><a href="/research/spikescope/results">Add from Strategy Results →</a></section>{% endif %}
+    {% if view!='detail' %}<div class="refresh-line"><span id="freshness-label">Loading stored research data…</span><div><span>Display time · Asia/Kuala_Lumpur (UTC+08:00)</span><span>Manual refresh</span></div></div>{% endif %}
+    <div id="error-banner" class="error" role="alert" hidden></div>
+    <section id="section" aria-label="{{ title }} results" aria-busy="true"><div class="loading"><img class="loading-mark" src="/static/icons/hades-logo.svg" width="32" height="32" alt="">Loading {{ title|lower }}…</div></section>
+    <footer><span>DuckDB detail source · read-only<span class="footer-sep">/</span>SQLite stores review metadata only</span><span>Published shortlist · indicator input only</span></footer>
+  </main>
+<div id="toast" role="status" hidden></div>
+<dialog id="annotation-dialog"><form id="annotation-form"><div class="dialog-head"><h2>Review qualifying result</h2><button type="button" class="close-dialog" aria-label="Close">×</button></div><p class="annotation-identity mono"></p><input type="hidden" name="key"><input type="hidden" name="version"><label>Research state<select name="state"><option value="candidate">Candidate</option><option value="reviewing">Reviewing</option><option value="shortlisted">Shortlisted</option><option value="rejected">Rejected</option></select></label><label>Tags · comma separated<input name="tags" maxlength="840" placeholder="robust-neighborhood, review-q4"></label><label>Research note<textarea name="note" maxlength="10000" rows="8" placeholder="Record methodology observations, caveats and follow-up work…"></textarea></label><p class="small">Shortlisted means selected for additional review. Publication is a separate explicit action on Notes / Shortlist and does not approve or execute a trade.</p><button class="primary" type="submit">Save review</button></form></dialog>
+<dialog id="comparison-dialog"><form id="comparison-form"><div class="dialog-head"><h2>Save comparison</h2><button type="button" class="close-dialog" aria-label="Close">×</button></div><label>Name<input name="name" required maxlength="120"></label><button class="primary" type="submit">Save comparison</button></form></dialog>
+<dialog id="batch-confirm-dialog" aria-labelledby="batch-confirm-title"><form id="batch-confirm-form"><div class="dialog-head"><h2 id="batch-confirm-title">Confirm batch review</h2><button type="button" class="close-dialog" aria-label="Cancel batch review" autofocus>×</button></div><p id="batch-confirm-description"></p><p>The complete research dataset and batch review will be saved. Previous snapshots remain available. A live evaluation must be run separately.</p><button class="primary" type="submit">Confirm review and publish snapshot</button></form></dialog>
+{% if view=='notes' %}{{ reset_dialog('SpikeScope', 'spikescope') }}{% endif %}
+{% endblock %}

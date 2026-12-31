@@ -1,0 +1,67 @@
+{% from "_shortlist_reset.html" import reset_control %}
+{% set batch = shortlist_batch %}
+{% set previous = shortlist_status.last_published %}
+{% set api = '/api/research/low-volatility/shortlists' %}
+{% if artifact_error %}<div class="notice research-warning" role="status"><span class="notice-icon">!</span><div><strong>Current research artifact unavailable</strong><span>{{ artifact_error }}. Saved notes and publication history remain readable. Current-source validation and publication are disabled until a compatible artifact returns.</span></div></div>{% endif %}
+
+<div class="research-grid two shortlist-snapshots lv-shortlist-snapshots">
+  <article class="panel published-snapshot">
+    <div class="panel-head"><h2>Last published snapshot</h2><span class="badge {{ 'good' if shortlist_status.active else 'warn' }}">{{ 'Active' if shortlist_status.active else 'Not active' }}</span></div>
+    {% if previous %}
+    <dl class="data-list">
+      <div><dt>Parameters / markets</dt><dd>{{ previous.parameters|length }} / {{ previous.parameters|map(attribute='symbol')|unique|list|length }}</dd></div>
+      <div><dt>Published</dt><dd><time datetime="{{ previous.created_at }}">{{ previous.created_at }}</time></dd></div>
+      <div><dt>Research dataset generated</dt><dd><time datetime="{{ previous.source_artifact.generated_at }}">{{ previous.source_artifact.generated_at }}</time></dd></div>
+      <div><dt>Research schema / methodology</dt><dd>v{{ previous.source_artifact.artifact_schema_version }} · <code>{{ previous.methodology_version }}</code></dd></div>
+      <div><dt>Version</dt><dd><a href="{{ api }}/versions/{{ previous.shortlist_version }}" target="_blank" rel="noopener" aria-label="Open Low Volatility manifest {{ previous.shortlist_version }}"><code>{{ previous.shortlist_version[:16] }}…</code></a></dd></div>
+    </dl>
+    {% if shortlist_status.last_artifact_saved %}<p><a href="{{ api }}/versions/{{ previous.shortlist_version }}/artifact">Download saved research dataset</a></p>{% else %}<p class="callout">This older publication has no archived research dataset.</p>{% endif %}
+    <details><summary>Published exact parameters · {{ previous.parameters|length }}</summary><div class="snapshot-list" tabindex="0" role="region" aria-label="Published Low Volatility parameters">{% for item in previous.parameters %}<div>{{ identity(item) }}</div>{% endfor %}</div></details>
+    {% if shortlist_status.active %}<button type="button" id="lv-deactivate-shortlist" class="danger-button" aria-haspopup="dialog">Deactivate active shortlist</button>{% endif %}
+    {% else %}<p class="empty-inline">No Low Volatility snapshot has been published in this {{ mode }} runtime.</p>{% endif %}
+    <p class="small">Editing reviews leaves published evaluator inputs unchanged. Previous versions, datasets and receipts remain available after replacement or deactivation.</p>
+  </article>
+  <article class="panel current-snapshot">
+    <div class="panel-head"><h2>Current shortlisted batch</h2><span class="badge {{ 'good' if batch.can_publish or batch.already_published else 'warn' }}">{{ 'Already published' if batch.already_published else 'Ready for batch review' if batch.can_publish else 'Needs attention' }}</span></div>
+    <dl class="data-list">
+      <div><dt>Parameters / markets</dt><dd>{{ batch.count }} / {{ batch.market_count }}</dd></div>
+      <div><dt>Changes from last publication</dt><dd>{{ batch.added|length }} added · {{ batch.removed|length }} removed · {{ batch.retained|length }} retained</dd></div>
+      <div><dt>Changed individual reviews</dt><dd>{{ batch.review_changed_count }}</dd></div>
+      <div><dt>Current research dataset</dt><dd>{% if batch.source_artifact %}<time datetime="{{ batch.source_artifact.generated_at }}">{{ batch.source_artifact.generated_at }}</time> · schema v{{ batch.source_artifact.artifact_schema_version }}{% else %}Unavailable — presence cannot be validated{% endif %}</dd></div>
+      <div><dt>Dataset SHA-256</dt><dd>{% if batch.source_artifact %}<code class="snapshot-hash">{{ batch.source_artifact.artifact_sha256 }}</code>{% else %}Unavailable{% endif %}</dd></div>
+      <div><dt>Batch fingerprint</dt><dd><code class="snapshot-hash">{{ batch.batch_id }}</code></dd></div>
+    </dl>
+    <p>Includes <strong>all {{ batch.count }} Shortlisted annotations</strong> across every Notes page. Note filters do not change this batch.</p>
+    {% if batch.already_published %}<p>This exact reviewed batch is already active. Open Low Volatility Live to run a separate evaluation.</p>{% else %}<p>Confirm the displayed batch and active pointer to review every parameter against this source, save its dataset and batch receipt, and activate a version. Publication does not evaluate markets.</p>{% endif %}
+    {% if batch.review_changed_count and not batch.already_published %}<p class="callout">{{ batch.review_changed_count }} individual reviews refer to an older or unrecorded dataset. Whole-batch confirmation acknowledges these against the current source without rewriting their notes or provenance.</p>{% endif %}
+    <button type="button" id="publish-batch" class="primary publish-batch" data-batch-id="{{ batch.batch_id }}" data-pointer="{{ batch.expected_pointer }}" data-count="{{ batch.count }}" data-replacing="{{ 'true' if shortlist_status.active else 'false' }}" aria-haspopup="dialog" {{ 'disabled' if not batch.can_publish else '' }}>{{ 'Current batch is already published' if batch.already_published else 'Review batch and replace snapshot' if shortlist_status.active else 'Review batch and publish snapshot' }}</button>
+    <p class="small">Every identity must pass validation. Changed annotations, source bytes or active pointer require a fresh review.</p>
+    <a class="batch-live-link" href="/live/low-volatility">Open Low Volatility Live →</a>
+  </article>
+</div>
+
+<article class="panel missing-parameters lv-panel-spaced">
+  <div class="panel-head"><h2>Missing saved parameters</h2><span>{{ missing_parameters.count }} to update</span></div>
+  <p>Check all saved Low Volatility annotations across states and pages, independent of note filters. Move identities absent from the current artifact to <strong>Candidate</strong> and add <strong>Missing from current artifact</strong>. Existing notes, other tags and review provenance are retained. Published versions are unchanged.</p>
+  <button type="button" id="lv-mark-missing" class="primary" data-snapshot-id="{{ missing_parameters.snapshot_id or '' }}" data-count="{{ missing_parameters.count }}" aria-haspopup="dialog" {{ 'disabled' if not missing_parameters.count or missing_parameters.error else '' }}>Move all missing to Candidate + tag ({{ missing_parameters.count }})</button>
+  {% if missing_parameters.error %}<p class="callout" role="status">Presence unknown. Missing parameters cannot be checked: {{ missing_parameters.error }}</p>{% elif not missing_parameters.count %}<p class="small">No missing saved parameters need updating.</p>{% endif %}
+  {{ reset_control(shortlist_reset, 'low-volatility', 'Low Volatility') }}
+</article>
+
+{% if batch.errors %}<article class="panel batch-validation lv-panel-spaced">
+  <div class="panel-head"><h2>Batch validation · {{ batch.errors|length }} issue{{ 's' if batch.errors|length != 1 else '' }}</h2></div>
+  <p>The active publication remains unchanged. Fix these identities or restore a compatible completed dataset, then review a fresh batch.</p>
+  <ul class="snapshot-list" tabindex="0" aria-label="Low Volatility batch validation issues">{% for issue in batch.errors %}<li>{{ issue }}</li>{% endfor %}</ul>
+</article>{% endif %}
+
+<article class="panel snapshot-parameters lv-panel-spaced">
+  <details id="lv-current-batch" {% if batch.errors and batch.count %}open{% endif %}><summary>Review every current batch parameter · {{ batch.count }}</summary>
+    <div class="table-wrap snapshot-list lv-shortlist-table" tabindex="0" role="region" aria-label="Current Low Volatility batch parameters"><table><thead><tr><th>Exact identity</th><th>Validation</th><th>Review</th></tr></thead><tbody>
+      {% for item in batch.parameters %}<tr><td>{{ identity(item) }}<small class="subline snapshot-token"><code>{{ item.token }}</code></small></td><td>{{ item.problem or 'Present in current dataset' }}{% if item.review_changed %}<small class="subline">Individual review source changed; batch confirmation required.</small>{% endif %}</td><td>{% if not item.problem %}<a href="/research/low-volatility/detail/{{ item.token|urlencode }}">Result</a>{% endif %} <button type="button" class="lv-review" data-key="{{ item.token }}" aria-label="Review {{ item.token }}">Review</button></td></tr>{% else %}<tr><td colspan="3">No shortlisted parameters. Select them in <a href="/research/low-volatility/results">Strategy Results</a>.</td></tr>{% endfor %}
+    </tbody></table></div>
+  </details>
+  {% if batch.removed %}<details><summary>Removed from last publication · {{ batch.removed|length }}</summary><div class="snapshot-list" tabindex="0" role="region" aria-label="Removed Low Volatility parameter tokens">{% for token in batch.removed %}<div><code>{{ token }}</code></div>{% endfor %}</div></details>{% endif %}
+  <p class="callout">The live methodology is <code>past-only-percentile-independent-horizon-overlap-futures-v2</code>. Historical sweep outcomes remain research evidence; live BUY, NO BUY and UNAVAILABLE indicators are evaluated separately.</p>
+</article>
+
+<section class="panel lv-panel-spaced"><div class="panel-head"><h2>Saved snapshot history</h2></div><div class="version-history">{% for version in shortlist_status.versions %}<div><a href="{{ api }}/versions/{{ version.shortlist_version }}" target="_blank" rel="noopener"><code>{{ version.shortlist_version[:12] }}…</code></a><span>{{ version.parameter_count }} parameters / {{ version.market_count }} markets · <time datetime="{{ version.created_at }}">{{ version.created_at }}</time>{% if version.is_active %} · active{% endif %}</span>{% if version.artifact_saved %}<a href="{{ api }}/versions/{{ version.shortlist_version }}/artifact">Research dataset</a>{% endif %}{% if version.batch_review_saved %}<a href="{{ api }}/versions/{{ version.shortlist_version }}/review" target="_blank" rel="noopener">Batch review receipt</a>{% endif %}</div>{% else %}<p class="empty-inline">No saved versions in this mode.</p>{% endfor %}</div></section>

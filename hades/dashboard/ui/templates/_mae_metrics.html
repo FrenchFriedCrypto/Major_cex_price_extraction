@@ -1,0 +1,11 @@
+{% macro mae_header() %}<th scope="col" title="Maximum adverse excursion: lowest raw-price return while a completed trade was held. Only complete candle paths are included.">MAE (mean / worst)</th>{% endmacro %}
+{% macro mae_cell(row, completed) %}
+  <td class="mae-metrics">
+    {% if row.get('mae_count') %}
+      {{ '%.2f'|format(row.mean_mae_pct) }}% / {{ '%.2f'|format(row.worst_mae_pct) }}%
+      <span class="subline">{{ row.mae_count }} / {{ completed }} complete paths</span>
+    {% else %}
+      <span class="null-value" title="No completed trade has a complete stored MAE path">N/A</span>
+    {% endif %}
+  </td>
+{% endmacro %}

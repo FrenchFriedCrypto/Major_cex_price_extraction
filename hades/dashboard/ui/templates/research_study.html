@@ -1,0 +1,70 @@
+{% extends "_shell.html" %}
+{% set research_tabs = true %}
+{% block title %}{{ app_label }} · Hades{% endblock %}
+{% block assets %}<script src="/static/research_study.js" defer></script>{% endblock %}
+{% block body_attributes %}data-workspace="research" data-research-app="{{ app_id }}" data-view="{{ view }}" data-api-root="{{ api }}"{% endblock %}
+{% block navigation %}{{ sidebar_navigation('research',research_apps,app_id,live_apps,'',views,'',active_research_page=view) }}{% endblock %}
+{% block breadcrumb %}Research <span>/</span> {{ app_label }}{% endblock %}
+{% block tabs %}{{ research_app_navigation(app_label,pages,view) }}{% endblock %}
+{% macro value(v) %}{{ '—' if v is none else ('%.4f'|format(v) if v is float else v) }}{% endmacro %}
+{% macro result_table(data) %}
+{% set primary = ('closed_trades','mean_return_pct','median_return_pct','win_rate_pct') %}
+<div class="table-wrap research-table" tabindex="0" role="region" aria-label="Strategy result table">
+  <table><thead><tr>{% for col in data.columns if col.key in primary %}<th scope="col">{{ col.label }}</th>{% endfor %}<th scope="col">Parameter ID</th>{% for key in data.settings %}<th scope="col">{{ key|replace('_',' ')|capitalize }}</th>{% endfor %}{% for col in data.columns if col.key not in primary %}<th scope="col">{{ col.label }}</th>{% endfor %}</tr></thead>
+  <tbody>{% for row in data.rows %}<tr>{% for col in data.columns if col.key in primary %}<td>{{ value(row.metrics[col.key]) }}</td>{% endfor %}<td><a href="{{ root }}/trades?parameter={{ row.parameter_id|urlencode }}">{{ row.parameter_id }}</a> <a href="{{ root }}/notes?parameters={{ row.parameter_id|urlencode }}">Review</a></td>{% for key in data.settings %}<td>{{ value(row.settings[key]) }}</td>{% endfor %}{% for col in data.columns if col.key not in primary %}<td>{{ value(row.metrics[col.key]) }}</td>{% endfor %}</tr>{% else %}<tr><td colspan="{{ 1 + data.settings|length + data.columns|length }}">No matching parameters.</td></tr>{% endfor %}</tbody></table>
+</div>
+{% endmacro %}
+{% macro pagination(data, query) %}
+<nav class="pagination" aria-label="Pagination">
+  {% if data.page > 1 %}<a href="?{{ query }}&amp;page={{ data.page-1 }}">Previous</a>{% endif %}
+  Page {{ data.page }} · {{ data.total }} rows
+  {% if data.page * data.page_size < data.total %}<a href="?{{ query }}&amp;page={{ data.page+1 }}">Next</a>{% endif %}
+</nav>
+{% endmacro %}
+{% block content %}
+<main id="content">
+  <div class="page-heading"><div><h1>{{ app_label }} — {{ pages[view].label }}</h1>
+  <p class="subtitle">Historical research, published Signals and paper Portfolio simulation.</p></div></div>
+  <p id="study-message" role="status" aria-live="polite"></p>
+  {% if unavailable %}
+  <section class="panel" role="status"><h2>Research artifact unavailable</h2><pre>{{ unavailable }}</pre><p>Generate or replace the artifact with the producer below, then reload this page.</p></section>
+  {% elif view == 'overview' %}
+  <section class="panel"><dl class="data-list">
+    {% for label, item in [('Methodology',payload.methodology),('Generated (UTC)',payload.generated_at),('Generation status',payload.status),('Scope',payload.scope),('Return basis',payload.return_mode),('Parameter sets',payload.parameters),('Sets with closed trades',payload.parameters_with_closed_trades),('Trade records',payload.trade_count),('Best mean return (%)',payload.best_mean_return_pct)] %}<div><dt>{{ label }}</dt><dd>{{ value(item) }}</dd></div>{% endfor %}
+  </dl></section>
+  <p><a href="{{ root }}/results">View strategy results</a></p>
+  {% elif view == 'results' %}
+  <form class="filterbar research-filters"><label>Minimum closed trades <input name="minimum" type="number" min="0" value="{{ minimum }}"></label><button>Apply</button></form>
+  {{ result_table(payload) }}{{ pagination(payload, 'minimum=' ~ minimum) }}
+  {% elif view == 'compare' %}
+  <form class="filterbar research-filters"><label>Exact parameter IDs (comma separated, up to six) <input name="parameters" value="{{ parameters }}" maxlength="1206" size="30"></label><button>Compare</button></form>
+  {% if parameters %}{% if payload.missing_parameters %}<p role="status">Not in this artifact: {{ payload.missing_parameters|join(', ') }}</p>{% endif %}{% if payload.rows %}{{ result_table(payload) }}{% else %}<p>No matching parameters.</p>{% endif %}{% else %}<p>Enter parameter IDs from Strategy Results to compare their stored metrics.</p>{% endif %}
+  {% elif view == 'trades' %}
+  <form class="filterbar research-filters"><label>Parameter ID <input name="parameter" value="{{ parameter }}" maxlength="200"></label><button>Apply</button></form>
+  <div class="table-wrap research-table" tabindex="0" role="region" aria-label="Trade records table"><table>
+  <thead><tr>{% for label in ('Parameter ID','Symbol','Side','Entry','Exit','Entry price','Exit price','Outcome','Return %','MAE %') %}<th scope="col">{{ label }}</th>{% endfor %}</tr></thead>
+  <tbody>{% for row in payload.rows %}<tr>{% for key in ('parameter_id','symbol','position_side','entry_date','exit_date','entry_price','exit_price','outcome_status','return_pct','mae_pct') %}<td>{{ value(row[key]) }}</td>{% endfor %}</tr>{% else %}<tr><td colspan="10">No matching trades.</td></tr>{% endfor %}</tbody></table></div>
+  {{ pagination(payload, 'parameter=' ~ (parameter|urlencode)) }}
+  {% endif %}
+  {% if view == 'notes' %}
+  <section class="panel">
+    <h2>Review and publish shortlist</h2>
+    <p>Enter exact research parameter IDs to freeze their evaluated markets. Publishing replaces the active selection for future Signals and paper capture; existing paper positions retain their original plans.</p>
+    <form class="filterbar"><label>Parameter IDs (comma separated)<input name="parameters" value="{{ parameters }}" maxlength="20100" required></label><button>Preview selection</button></form>
+    {% if payload and payload.preview %}
+    {% set batch = payload.preview %}
+    <p>{{ batch.parameters|length }} research parameter set(s) · {{ batch.identities|length }} strategy-market identities</p>
+    <p>Source generation: {{ batch.source.generated_at }}</p>
+    <details><summary>Exact selected identities and market scope</summary><div class="table-wrap"><table><thead><tr><th>Parameter</th><th>Market / benchmark</th><th>Effective settings</th><th>Frozen candidates (TWAP)</th></tr></thead><tbody>{% for p in batch.identities %}<tr><td>{{ p.parameter_id }}</td><td>{{ p.symbol }}</td><td>{% for key, value in p.settings.items() if key != 'altcoins' %}<div>{{ key|replace('_',' ') }}: {{ value }}</div>{% endfor %}</td><td>{{ p.settings.altcoins|join(', ') if p.settings.altcoins is defined else '—' }}</td></tr>{% endfor %}</tbody></table></div></details>
+    <button id="study-publish" data-parameters='{{ batch.parameters|tojson }}' data-batch="{{ batch.batch }}" data-pointer="{{ batch.expected_pointer }}">Publish reviewed selection</button>
+    {% endif %}
+    <h2>Active publication</h2>
+    {% if publication.active %}<p><code title="{{ publication.active.shortlist_version }}">{{ publication.active.shortlist_version[:12] }}…</code> · {{ publication.active.parameters|length }} identities</p><button id="study-deactivate" data-pointer="{{ pointer }}">Deactivate</button>{% else %}<p>No active shortlist.</p>{% endif %}
+    <p><a href="/live/{{ app_id }}">Open Signals</a></p>
+    <h2>Saved versions</h2>
+    <ul>{% for version in publication.versions %}<li><a href="{{ api }}/shortlists/versions/{{ version.shortlist_version }}">{{ version.created_at }} · {{ version.parameter_count }} identities</a> · <a href="{{ api }}/shortlists/versions/{{ version.shortlist_version }}/artifact">Artifact</a> · <a href="{{ api }}/shortlists/versions/{{ version.shortlist_version }}/review">Review</a></li>{% else %}<li>No saved versions.</li>{% endfor %}</ul>
+  </section>
+  {% endif %}
+  {% if view == 'overview' or unavailable %}<h2>Research source</h2><p>Run from the repository root:</p><pre>python "regime research/hades/{{ producer }}"</pre><p>Artifact:</p><pre>{{ artifact_path }}</pre>{% endif %}
+</main>
+{% endblock %}

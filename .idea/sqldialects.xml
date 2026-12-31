@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="SqlDialectMappings">
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/001_initial.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/002_history_indexes.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/003_research_state.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/004_live_indicator_jobs.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/005_research_app_state.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/006_research_artifact_sweep_id.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/007_tracker.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/008_tracker_optional_sizing.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/009_tracker_action_history.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/010_simulation_foundation.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/011_low_volume_simulation.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/012_portfolio_backup_status.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/013_activity_text_codes.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/014_combined_twap.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/015_intraday_studies.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/016_standalone_studies.sql" dialect="GenericSQL" />
+    <file url="file://$PROJECT_DIR$/hades/dashboard/engine/migrations/017_retire_low_volume.sql" dialect="GenericSQL" />
+  </component>
+</project>

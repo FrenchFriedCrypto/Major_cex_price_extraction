@@ -1,0 +1,59 @@
+{% set intraday_app_id = intraday_app_id|default('dip') %}
+{% set intraday_label = intraday_label|default('Dip') %}
+{% from "_shortlist_reset.html" import reset_control %}
+{% set batch = payload.shortlist_batch %}
+{% set status = batch.shortlist_status %}
+{% set previous = status.last_published %}
+{% set api = '/api/research/' ~ intraday_app_id ~ '/shortlists' %}
+<section id="dip-shortlist" aria-label="{{ intraday_label }} shortlist publication">
+  <div class="research-grid two shortlist-snapshots">
+    <article class="panel published-snapshot">
+      <div class="panel-head"><h2>Last published snapshot</h2><span class="badge {{ 'good' if status.active else 'warn' }}">{{ 'Active' if status.active else 'Not active' }}</span></div>
+      {% if previous %}
+      <dl class="data-list">
+        <div><dt>Version</dt><dd><code>{{ previous.shortlist_version }}</code></dd></div>
+        <div><dt>Published</dt><dd><time datetime="{{ previous.created_at }}">{{ previous.created_at }}</time></dd></div>
+        <div><dt>Parameters / markets</dt><dd>{{ previous.parameters|length }} / {{ previous.parameters|map(attribute='symbol')|unique|list|length }}</dd></div>
+        <div><dt>Source generation (UTC)</dt><dd>{{ previous.source_artifact.generated_at }}</dd></div>
+        <div><dt>Source SHA-256</dt><dd><code>{{ previous.source_artifact.artifact_sha256 }}</code></dd></div>
+      </dl>
+      <p><a href="{{ api }}/versions/{{ previous.shortlist_version }}">Download manifest</a>{% if status.last_artifact_saved %} · <a href="{{ api }}/versions/{{ previous.shortlist_version }}/artifact">Download research dataset</a>{% endif %} · <a href="{{ api }}/versions/{{ previous.shortlist_version }}/review">Download batch review</a></p>
+      <details><summary>Published exact identities · {{ previous.parameters|length }}</summary><div class="snapshot-list" role="region" tabindex="0" aria-label="Published {{ intraday_label }} identities">{% for item in previous.parameters %}<div>{{ item.symbol }} · {{ item.analysis }} · threshold fraction {{ item.threshold_fraction }} ({{ item.threshold_fraction * 100 }}%) · horizon {{ item.horizon_days }} {{ 'day' if item.horizon_days == 1 else 'days' }} · signal mode {{ item.signal_mode if item.signal_mode is not none else 'not applicable' }} · crossings only {{ item.crossings_only if item.crossings_only is not none else 'not applicable' }}</div>{% endfor %}</div></details>
+      {% if status.active %}<button type="button" class="danger-button" id="dip-deactivate">Deactivate active shortlist</button>{% endif %}
+      {% else %}<p class="empty-inline">No {{ intraday_label }} snapshot has been published in this dashboard mode.</p>{% endif %}
+      <p class="small">Earlier versions and their review receipts remain available after replacement or deactivation.</p>
+    </article>
+    <article class="panel current-snapshot">
+      <div class="panel-head"><h2>Entire current shortlisted batch</h2><span class="badge {{ 'good' if batch.can_publish or batch.already_published else 'warn' }}">{{ 'Already published' if batch.already_published else 'Ready for review' if batch.can_publish else 'Needs attention' }}</span></div>
+      <dl class="data-list">
+        <div><dt>Parameters / markets</dt><dd>{{ batch.count }} / {{ batch.market_count }}</dd></div>
+        <div><dt>Change from last publication</dt><dd>{{ batch.added|length }} added · {{ batch.removed|length }} removed · {{ batch.retained|length }} retained</dd></div>
+        <div><dt>Older or unrecorded individual reviews</dt><dd>{{ batch.review_changed_count }}</dd></div>
+        <div><dt>Current source generation (UTC)</dt><dd>{{ batch.source_artifact.generated_at if batch.source_artifact else 'Unknown — dataset unavailable' }}</dd></div>
+        <div><dt>Current source path</dt><dd><code>{{ batch.source_artifact.artifact_path if batch.source_artifact else 'Unknown' }}</code></dd></div>
+        <div><dt>Current source SHA-256</dt><dd><code>{{ batch.source_artifact.artifact_sha256 if batch.source_artifact else 'Unknown' }}</code></dd></div>
+        <div><dt>Batch ID</dt><dd><code>{{ batch.batch_id }}</code></dd></div>
+      </dl>
+      {% if batch.completion_context %}<p>Source completion: {{ batch.completion_context.completion_status }} · {{ batch.completion_context.completed_evaluations }} completed · {{ batch.completion_context.skipped_evaluations }} skipped · {{ batch.completion_context.failed_evaluations }} failed evaluations. Unrelated skips or failures do not remove valid selected results.</p>{% endif %}
+      <p><strong>All {{ batch.count }} saved Shortlisted identities</strong> are included across every page. Visible note filters and pagination do not limit publication.</p>
+      <p>Confirming reviews the displayed batch against the current artifact, archives verified DuckDB bytes and a batch-review receipt, then activates a new immutable manifest. It does not run a live evaluation. Individual review dates and notes are retained.</p>
+      <button type="button" class="primary publish-batch" id="dip-publish-batch" data-batch-id="{{ batch.batch_id }}" data-pointer="{{ batch.expected_pointer }}" data-count="{{ batch.count }}" data-added="{{ batch.added|length }}" data-removed="{{ batch.removed|length }}" data-retained="{{ batch.retained|length }}" data-generation="{{ batch.source_artifact.generated_at if batch.source_artifact else '' }}" data-source-path="{{ batch.source_artifact.artifact_path if batch.source_artifact else '' }}" data-source-sha="{{ batch.source_artifact.artifact_sha256 if batch.source_artifact else '' }}" data-replacing="{{ 'true' if status.active else 'false' }}" {{ 'disabled' if not batch.can_publish else '' }}>{{ 'Current batch is already published' if batch.already_published else 'Review batch and replace snapshot' if status.active else 'Review batch and publish snapshot' }}</button>
+      <button type="button" id="dip-refresh-batch">Refresh batch preview</button>
+      <p class="small">Any annotation, source, or active pointer change requires a fresh confirmation.</p>
+    </article>
+  </div>
+  {% if batch.errors %}<article class="panel batch-validation"><div class="panel-head"><h2>Batch validation · {{ batch.errors|length }} issue{{ 's' if batch.errors|length != 1 else '' }}</h2></div><p>The active publication is unchanged. These issues cover the entire saved Shortlisted batch, including notes on other pages.</p><ul class="snapshot-list" tabindex="0" aria-label="All {{ intraday_label }} batch validation issues">{% for issue in batch.errors %}<li>{{ issue }}</li>{% endfor %}</ul></article>{% endif %}
+  <article class="panel missing-parameters"><div class="panel-head"><h2>Missing saved parameters</h2><span>{{ payload.missing_parameters.count }} to update</span></div><p>This read-only preview checks all saved {{ intraday_label }} review states and pages, independent of the visible filters. Confirmation moves verified missing identities to Candidate and adds the existing missing-artifact tag. Notes, other tags and individual provenance are retained; published versions remain intact.</p>
+    <button type="button" id="dip-mark-missing" class="primary" data-snapshot-id="{{ payload.missing_parameters.snapshot_id or '' }}" {{ 'disabled' if not payload.missing_parameters.count or payload.missing_parameters.error else '' }}>Move all missing to Candidate + tag ({{ payload.missing_parameters.count }})</button>
+    {% if payload.missing_parameters.error %}<p class="callout" role="status">Presence unknown: {{ payload.missing_parameters.error }}</p>{% elif not payload.missing_parameters.count %}<p class="small">No saved identities need missing-parameter cleanup.</p>{% endif %}
+    {{ reset_control(payload.shortlist_reset, intraday_app_id, intraday_label) }}
+</article>
+  <article class="panel snapshot-parameters"><details id="dip-batch-identities" {% if batch.errors and batch.count %}open{% endif %}><summary>Review all current batch identities · {{ batch.count }}</summary><div class="table-wrap snapshot-list" tabindex="0" role="region" aria-label="Entire {{ intraday_label }} shortlisted batch"><table><thead><tr><th>Symbol / exact token</th><th>Analysis</th><th>Threshold fraction / percent</th><th>Horizon</th><th>Signal mode</th><th>Crossings only</th><th>Presence / validation</th><th>Review</th></tr></thead><tbody>
+  {% for item in batch.parameters %}<tr><td>{{ item.symbol|default('Invalid identity') }}<small class="subline snapshot-token"><code>{{ item.token }}</code></small></td><td>{{ item.analysis|default('—') }}</td><td>{% if item.threshold_fraction is defined %}{{ item.threshold_fraction }} ({{ item.threshold_fraction * 100 }}%){% else %}—{% endif %}</td><td>{{ item.horizon_days|default('—') }}{% if item.horizon_days is defined %} {{ 'day' if item.horizon_days == 1 else 'days' }}{% endif %}</td><td>{{ item.signal_mode if item.signal_mode is defined and item.signal_mode is not none else 'Not applicable' }}</td><td>{{ item.crossings_only if item.crossings_only is defined and item.crossings_only is not none else 'Not applicable' }}</td><td>{{ item.problem or 'Present in current dataset' }}{% if item.review_changed %}<small class="subline">Older or unrecorded individual review</small>{% endif %}</td><td><button type="button" class="text-button dip-review" data-key="{{ item.token }}">Edit note</button></td></tr>{% else %}<tr><td colspan="8">No saved Shortlisted identities. Review {{ intraday_label }} Strategy Results to build a batch.</td></tr>{% endfor %}
+  </tbody></table></div></details>
+  {% if batch.added %}<details><summary>Added identities · {{ batch.added|length }}</summary><div class="snapshot-list" tabindex="0">{% for token in batch.added %}<div><code>{{ token }}</code></div>{% endfor %}</div></details>{% endif %}
+  {% if batch.removed %}<details><summary>Removed identities · {{ batch.removed|length }}</summary><div class="snapshot-list" tabindex="0">{% for token in batch.removed %}<div><code>{{ token }}</code></div>{% endfor %}</div></details>{% endif %}
+  <p class="callout">{% if intraday_app_id == "dip" %}<a href="/live/dip">Dip Live</a>{% else %}<a href="/portfolio">Portfolio simulation</a>{% endif %} Published versions are available to Portfolio simulation, which evaluates complete UTC days. A historical threshold entry is not an available current quote.</p>
+  </article>
+  <article class="panel"><div class="panel-head"><h2>Saved snapshot history</h2></div><div class="version-history">{% for version in status.versions %}<div><code>{{ version.shortlist_version[:16] }}…</code><span>{{ version.parameter_count }} identities · {{ version.market_count }} markets · {{ version.created_at }}{% if version.is_active %} · active{% endif %}</span><a href="{{ api }}/versions/{{ version.shortlist_version }}">Manifest</a>{% if version.artifact_saved %}<a href="{{ api }}/versions/{{ version.shortlist_version }}/artifact">Dataset</a>{% endif %}{% if version.batch_review_saved %}<a href="{{ api }}/versions/{{ version.shortlist_version }}/review">Batch review</a>{% endif %}</div>{% else %}<p class="empty-inline">No saved {{ intraday_label }} versions in this mode.</p>{% endfor %}</div></article>
+</section>

@@ -1,0 +1,40 @@
+{% from "_navigation.html" import sidebar_navigation, research_app_navigation %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <meta name="htmx-config" content='{"allowEval":false,"includeIndicatorStyles":false}'>
+  <meta name="application-name" content="Hades">
+  <meta name="description" content="Local strategy research and portfolio simulation.">
+  <meta property="og:site_name" content="Hades"><meta property="og:image" content="/static/icons/hades-512.png">
+  <title>{% block title %}Hades{% endblock %}</title>
+  <link rel="icon" href="/static/icons/hades-logo.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+  <link rel="manifest" href="/static/site.webmanifest">
+  {% include "_theme_head.html" %}
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/navigation.js" defer></script>
+  {% block assets %}{% endblock %}
+  <link rel="stylesheet" href="/static/desk.css">
+</head>
+<body {% block body_attributes %}{% endblock %}>
+<a class="skip" href="#{{ main_id|default('content') }}">{% block skip_label %}Skip to content{% endblock %}</a>
+<aside class="sidebar">
+  <a class="brand" href="/portfolio" aria-label="Hades home"><img class="brand-mark" src="/static/icons/hades-logo.svg" width="34" height="34" alt="">HADES</a>
+  <button type="button" id="desk-menu" aria-controls="desk-destinations" aria-expanded="false" hidden>Menu</button>
+  {% block navigation %}{% endblock %}
+  {% include "_theme_control.html" %}
+</aside>
+<div class="workspace {{ workspace_class|default('') }}">
+  <header class="topbar{% if research_tabs %} research-topbar{% endif %}">
+    <div class="topbar-primary">
+      <span class="breadcrumb">{% block breadcrumb %}{% endblock %}</span>
+      <span class="mode {{ mode }}">{{ 'Demo' if mode == 'demo' else 'Real' }} workspace</span>
+    </div>
+    {% block tabs %}{% endblock %}
+  </header>
+  {% block content %}{% endblock %}
+</div>
+</body>
+</html>

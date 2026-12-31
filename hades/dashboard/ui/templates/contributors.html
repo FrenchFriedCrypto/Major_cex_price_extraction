@@ -1,0 +1,21 @@
+<div class="contributors">
+  <h3>{{ category|capitalize }} · contributing source families</h3>
+  {% for family in contributors %}
+  <details open>
+    <summary>{{ family.family }} · {{ family.signals|length }} actual event(s)</summary>
+    {% for s in family.signals %}
+    <div class="contributor">
+      <strong>{{ s.instance_id }} · {{ s.intent }}</strong>
+      <span>{{ s.scope.instrument.symbol }} / {{ s.scope.instrument.market }} · {{ s.scope.group.id }} · {{ s.availability }}</span>
+      <p>{{ s.reason }}</p>
+      <code>event {{ s.event_id }}</code>
+      <span>Config v{{ s.config.version }} · run {{ s.run_id }}</span>
+    </div>
+    {% else %}
+    <p>No current contributing signal. Scope status: {% for i in family.instances %}{{ i.status }} {% endfor %}. This is not an inferred no_signal event.</p>
+    {% endfor %}
+  </details>
+  {% else %}
+  <p>No families in this category for the selected intent.</p>
+  {% endfor %}
+</div>

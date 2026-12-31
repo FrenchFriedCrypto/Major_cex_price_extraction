@@ -1,0 +1,45 @@
+/* Keep long immutable IDs and local source errors readable in narrow views. */
+body[data-view="live-crash-twap"] .crash-live-view .notice > div,
+body[data-view="live-crash-twap"] .crash-live-view .panel,
+body[data-view="live-crash-twap"] .crash-live-view .history-job {
+  min-width: 0;
+}
+body[data-view="live-crash-twap"] .crash-live-view .spikescope-read-error,
+body[data-view="live-crash-twap"] .crash-live-view .notice,
+body[data-view="live-crash-twap"] .crash-live-view .small,
+body[data-view="live-crash-twap"] .crash-live-view .mono,
+body[data-view="live-crash-twap"] .crash-live-view code,
+body[data-view="live-crash-twap"] .crash-live-view .data-list dd {
+  overflow-wrap: anywhere;
+}
+
+.crash-parameter-list { display:grid; gap:12px; margin:12px 0 16px; min-width:0 }
+.crash-live-view .live-parameter-block,
+.crash-live-view .crash-event-card,
+.crash-live-view .crash-candidate-card { min-width:0; max-width:100%; overflow-wrap:anywhere }
+.crash-live-view .crash-config,
+.crash-live-view .crash-scope,
+.crash-live-view .crash-target { font-size:12px; line-height:1.55; margin:8px 0 }
+.crash-live-view .crash-target { color:var(--crash-live-view-crash-target-text) }
+.crash-live-view .live-parameter-diagnostics pre,
+.crash-live-view .crash-event-card pre,
+.crash-live-view .crash-candidate-card pre { white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; max-height:360px; overflow:auto }
+.crash-live-view .crash-shared-policy { margin:8px 0; padding:9px 12px; border:1px solid var(--line); border-radius:6px; background:var(--surface); font-size:12px; overflow-wrap:anywhere }
+.crash-live-view .crash-shared-policy .evidence-list > div,
+.crash-live-view .crash-event-card .evidence-list > div,
+.crash-live-view .crash-candidate-card .evidence-list > div { grid-template-columns:minmax(0,1fr) minmax(0,1.5fr) }
+.crash-live-view .crash-coverage-list { display:grid; gap:8px; margin:10px 0 }
+.crash-live-view .crash-coverage-list article { min-width:0; padding:8px; border:1px solid var(--line); border-radius:5px }
+.crash-live-view .crash-coverage-list span { margin-left:8px }
+.crash-live-view .crash-coverage-list p { margin:5px 0 0 }
+.crash-live-view .crash-event-card,
+.crash-live-view .crash-candidate-card { padding:11px 12px; margin:10px 0; border:1px solid var(--line); border-radius:7px; background:var(--surface) }
+.crash-live-view .crash-event-card header,
+.crash-live-view .crash-candidate-card header { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:5px 12px }
+.crash-live-view .crash-event-card h4,
+.crash-live-view .crash-candidate-card h4 { margin:0; font-size:13px }
+.crash-live-view .crash-event-card p,
+.crash-live-view .crash-candidate-card p { margin:7px 0; font-size:12px; line-height:1.5 }
+.crash-live-view .crash-event-card details,
+.crash-live-view .crash-candidate-card details { min-width:0; font-size:12px }
+.crash-live-view .crash-event-card .live-parameter-actions { align-items:flex-start }

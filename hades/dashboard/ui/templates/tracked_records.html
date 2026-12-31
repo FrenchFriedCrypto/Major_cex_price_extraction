@@ -1,0 +1,39 @@
+{% extends "_shell.html" %}
+
+{% block title %}Track · Hades{% endblock %}
+{% block assets %}
+<link rel="stylesheet" href="/static/tracker_configuration.css">
+<script src="/static/tracker_overview.js" defer></script>
+{% endblock %}
+{% block body_attributes %}data-view="tracked-records" data-mode="{{ mode }}" data-workspace="live"{% endblock %}
+{% block skip_label %}Skip to Track{% endblock %}
+{% block navigation %}{{ sidebar_navigation('live', research_apps, '', live_apps, '', views, 'track') }}{% endblock %}
+{% block breadcrumb %}Portfolio <span>/</span> Track{% endblock %}
+{% block content %}
+<main id="content" class="tracker-main track-overview"><div class="page-heading"><div><p class="eyebrow">LIVE TRADING · TRACKER</p><h1 tabindex="-1">Track</h1><p class="subtitle">One saved event per card. Planned steps and recorded actions remain separate.</p></div><div class="tracked-heading-links"><a class="button-link" href="/live/track/history">Action History</a><a class="button-link" href="/live/track/configuration">Tracker Configuration</a></div></div>
+  <p id="track-overview-feedback" role="status" aria-live="polite" hidden></p>
+  {% if error %}<p class="tracker-page-error" role="alert">{{ error }}</p>{% endif %}
+  <section class="track-summary" aria-label="Active tracker summary">
+    <div><strong>{{ overview.summary.active_events }}</strong><span>Active events</span></div>
+    <div><strong>{{ overview.summary.due_today_steps }}</strong><span>Pending action steps due today</span></div>
+    <div><strong>{{ overview.summary.overdue_steps }}</strong><span>Overdue pending action steps</span></div>
+    <div><strong>{{ overview.summary.unscheduled_events }}</strong><span>Active events with no next action date</span></div>
+  </section>
+  <form class="track-overview-filters" method="get" action="/live/track" aria-label="Filter tracked events">
+    <label>Status<select name="status"><option value="active"{% if overview.filters.status == 'active' %} selected{% endif %}>Active</option><option value="completed"{% if overview.filters.status == 'completed' %} selected{% endif %}>Completed</option><option value="all"{% if overview.filters.status == 'all' %} selected{% endif %}>All</option></select></label>
+    <label>Application<select name="application_id"><option value="">All applications</option>{% for key, app in live_apps.items() %}<option value="{{ key }}"{% if overview.filters.application_id == key %} selected{% endif %}>{{ app.label }}</option>{% endfor %}</select></label>
+    <label>Symbol or title<input name="search" value="{{ overview.filters.search }}" maxlength="100" type="search"></label>
+    <label>Due state<select name="due"><option value="all"{% if overview.filters.due == 'all' %} selected{% endif %}>All due states</option><option value="today"{% if overview.filters.due == 'today' %} selected{% endif %}>Due today</option><option value="overdue"{% if overview.filters.due == 'overdue' %} selected{% endif %}>Overdue</option><option value="unscheduled"{% if overview.filters.due == 'unscheduled' %} selected{% endif %}>No next action date set</option></select></label>
+    <button type="submit" class="primary">Apply filters</button><a href="/live/track">Clear</a>
+  </form>
+  {% if overview.rows %}<div class="track-card-list" role="list">{% for record in overview.rows %}<article role="listitem" class="tracked-list-item track-card" data-record-id="{{ record.id }}" data-edit-version="{{ record.edit_version }}">
+    <div class="track-card-heading"><div><p class="eyebrow">{{ record.application_name }}{% if record.status == 'completed' %} · Completed{% endif %}</p><h2><a href="/live/track/{{ record.id }}">{{ record.title }}</a></h2><p>{{ record.single_symbol if record.instrument_count == 1 else ('Basket · ' ~ record.instrument_count ~ ' instruments') if record.instrument_count > 1 else 'Reference result · no suggested instruments' }}{% if record.crash_trigger_date %} · Source event {{ record.crash_trigger_date }}{% endif %} · Tracked <time datetime="{{ record.created_at }}">{{ record.tracked_date }}</time></p></div></div>
+    <dl class="track-card-metrics"><div><dt>Saved recommended buys</dt><dd>{{ record.recommended_total|price_display if record.recommended_total is not none else 'Unavailable' }}{% if record.recommended_total is not none %} USDT{% endif %}</dd></div><div><dt>Actual recorded buys</dt><dd>{{ record.actual_buy_total|price_display if record.actual_buy_total is not none else 'Not recorded' }}{% if record.actual_buy_total is not none %} USDT{% endif %}</dd></div><div><dt>Planned step progress</dt><dd>{{ record.done_steps }} of {{ record.total_steps }} done · {{ record.skipped_steps }} skipped · {{ record.pending_steps }} pending</dd></div></dl>
+    <div class="track-next-action"><h3>Next outstanding action</h3>{% if record.next_step_id %}<p class="track-due-label">{% if record.due_state == 'overdue' %}Overdue — {% elif record.due_state == 'today' %}Due today — {% elif record.due_state == 'upcoming' %}Upcoming — {% elif record.due_state == 'completed' %}Plan retained — {% else %}Date not set — {% endif %}{{ record.next_due_label }}</p><p><strong>{{ 'Sell / exit' if record.next_type == 'sell' else record.next_type|title }} · {{ record.next_symbol or 'Event-wide' }}</strong> · {{ record.next_instruction }}</p>{% if record.due_state == 'overdue' %}<p class="track-due-context">Scheduled date passed; this step is still pending. Execution is not confirmed.</p>{% endif %}{% else %}<p>No pending steps.</p>{% endif %}</div>
+    <p class="track-notes"><strong>Notes:</strong> {{ record.notes_preview or 'None yet' }}</p>
+    <div class="track-card-actions"><a class="button-link" href="/live/track/{{ record.id }}">Open</a><a class="button-link" href="/live/track/{{ record.id }}#record-actions">Record action</a><button type="button" class="track-status-button" data-status="{{ 'completed' if record.status == 'active' else 'active' }}">{{ 'Completed' if record.status == 'active' else 'Reopen' }}</button><span class="track-status-feedback" role="status" aria-live="polite"></span></div>
+  </article>{% endfor %}</div>{% else %}<div class="empty"><h2>No matching tracked events</h2><p>{% if overview.summary.active_events == 0 and overview.filters.status == 'active' and overview.filters.due == 'all' and not overview.filters.search and not overview.filters.application_id %}No active events. Open Completed or All to see saved records, or choose Track from a stored live result.{% else %}Adjust the filters or open Completed or All to see other saved records.{% endif %}</p></div>{% endif %}
+  <nav class="pagination" aria-label="Tracked event pages"><span>Page {{ overview.page }} of {{ overview.pages }} · {{ overview.total }} events</span>{% if overview.page > 1 %}<a href="{{ previous_href }}">← Previous</a>{% endif %}{% if overview.page < overview.pages %}<a href="{{ next_href }}">Next →</a>{% endif %}</nav>
+  <footer><span>Saved snapshots remain readable without their research artifact.</span><span>No automatic execution</span></footer>
+</main>
+{% endblock %}

@@ -1,0 +1,9 @@
+{% macro market_pagination(view, app_id) -%}
+{% if view.pages is defined %}
+<nav class="pagination" aria-label="{{ app_id|replace('-', ' ')|title }} market pages">
+  <button type="button" id="{{ app_id }}-page-prev" data-market-page="{{ view.page - 1 }}"{% if view.page <= 1 %} disabled{% endif %}>Previous</button>
+  <span>Page {{ view.page }} of {{ view.pages }} · {{ view.market_cards|length }} of {{ view.matching_market_count }} matching markets shown</span>
+  <button type="button" id="{{ app_id }}-page-next" data-market-page="{{ view.page + 1 }}"{% if view.page >= view.pages %} disabled{% endif %}>Next</button>
+</nav>
+{% endif %}
+{%- endmacro %}

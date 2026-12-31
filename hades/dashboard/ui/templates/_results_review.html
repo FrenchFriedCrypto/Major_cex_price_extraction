@@ -1,0 +1,18 @@
+{% macro research_status(token, annotation) -%}
+{% set state = annotation.state if annotation else 'candidate' %}
+<select class="research-status-select research-state {{ state }}" data-result-status data-key="{{ token }}" data-current-state="{{ state }}" aria-label="Research status for {{ token }}">
+  {% for option in ['candidate', 'reviewing', 'shortlisted', 'rejected'] %}<option value="{{ option }}" {{ 'selected' if state == option else '' }}>{{ option|capitalize }}</option>{% endfor %}
+</select>
+{%- endmacro %}
+
+{% macro results_actions(page, csv_href, json_href, export_class='', count_label='matching across all pages') -%}
+<div class="research-result-actions" aria-label="Result actions">
+  <span>{{ page.total }} {{ count_label }}</span>
+  <div class="research-result-action-buttons">
+    <a class="button-link research-result-action {{ export_class }}" data-kind="results" data-export="results" data-format="csv" href="{{ csv_href }}">Export CSV</a>
+    <a class="button-link research-result-action {{ export_class }}" data-kind="results" data-export="results" data-format="json" href="{{ json_href }}">Export JSON</a>
+    <button type="button" class="research-result-action bulk-shortlist-matching" data-result-shortlist data-match-count="{{ page.total }}" data-results-page="{{ page.page }}" {{ 'disabled' if not page.total else '' }}>Shortlist all matching</button>
+  </div>
+</div>
+<div id="results-review-message" class="notice" role="status" tabindex="-1" hidden></div>
+{%- endmacro %}

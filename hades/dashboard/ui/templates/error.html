@@ -1,0 +1,16 @@
+{% extends "_shell.html" %}
+
+{% block title %}{{ status_code }} · Hades{% endblock %}
+{% block skip_label %}Skip to content{% endblock %}
+{% block navigation %}{{ sidebar_navigation('live', research_apps, '', live_apps, '', views, '') }}{% endblock %}
+{% block breadcrumb %}Hades{% endblock %}
+{% block content %}
+<main id="content">
+
+    <p class="eyebrow">LOCAL DASHBOARD</p>
+    <h1>{{ status_code }}</h1>
+    <h2>{{ heading }}</h2>
+    <p>{{ message }}</p>
+    <a class="button-link" href="/">Return to Hades</a>
+  </main>
+{% endblock %}

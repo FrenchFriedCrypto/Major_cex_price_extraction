@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="lab-token" content="__LAB_TOKEN__">
+  <title>Research Lab · Hades</title>
+  <link rel="stylesheet" href="/assets/lab.css">
+  <script defer src="/assets/lab.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#workspace">Skip to workspace</a>
+  <aside class="side" aria-label="Research Lab navigation">
+    <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true">▤</span><span>HADES <small>RESEARCH LAB</small></span></a>
+    <div class="scope"><span class="scope-dot"></span> TWAP and volatility research</div>
+    <nav>
+      <a href="#overview" data-nav="overview"><span aria-hidden="true">▦</span> Overview</a>
+      <a href="#experiments" data-nav="experiments"><span aria-hidden="true">⚗</span> Experiments</a>
+      <a href="#runs" data-nav="runs"><span aria-hidden="true">▤</span> Runs <small id="nav-runs">0</small></a>
+      <a href="#metrics" data-nav="metrics"><span aria-hidden="true">▥</span> Strategy metrics</a>
+      <a href="#compare" data-nav="compare"><span aria-hidden="true">≋</span> Compare</a>
+      <a href="#shortlist" data-nav="shortlist"><span aria-hidden="true">☆</span> Shortlist <small id="nav-shortlist">0</small></a>
+      <a href="#notes" data-nav="notes"><span aria-hidden="true">▱</span> Research notes</a>
+    </nav>
+    <div class="side-foot"><span class="mini-label">LOCAL WORKSPACE</span><p>Archived results stay read-only. Your experiments, shortlist and notes live in the Lab catalog.</p></div>
+  </aside>
+  <div class="main">
+    <header class="topbar"><div class="breadcrumbs">Research <span>/</span> TWAP, Intraday &amp; Volatility</div><div class="top-actions"><label class="accounting-control" for="accounting-mode">Accounting <select id="accounting-mode" aria-label="Trade accounting"><option value="stop80">−80% stop</option><option value="stop60">−60% stop</option><option value="stop40">−40% stop</option><option value="original">Original</option></select></label><span class="status" id="live-status">Loading</span><button class="button secondary" data-action="import">Import sources</button><button class="button primary" data-action="new-experiment">+ New experiment</button></div></header>
+    <main id="workspace" tabindex="-1" aria-live="polite"><div class="empty">Loading your research workspace…</div></main>
+    <footer>Hades Research Lab <span>Local data · Historical pre-cost research · Independent of Portfolio and Signals</span></footer>
+  </div>
+  <dialog id="editor" aria-labelledby="dialog-title"><div class="dialog-head"><h2 id="dialog-title">Editor</h2><button class="icon-button" data-action="close-dialog" aria-label="Close dialog">×</button></div><div id="dialog-body"></div></dialog>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

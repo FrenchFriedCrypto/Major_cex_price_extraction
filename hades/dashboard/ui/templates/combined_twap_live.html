@@ -1,0 +1,13 @@
+{% extends "_shell.html" %}
+{% block title %}{{ app_label }} Signals · Hades{% endblock %}
+{% block assets %}<link rel="stylesheet" href="/static/combined_twap.css"><script src="/static/combined_twap.js" defer></script>{% endblock %}
+{% block body_attributes %}data-workspace="live" data-api-root="{{ api }}" data-active-job="{{ status.active_job.job_id if status.active_job else '' }}"{% endblock %}
+{% block navigation %}{{ sidebar_navigation('live',research_apps,'',live_apps,app_id,views,'') }}{% endblock %}
+{% block breadcrumb %}Signals <span>/</span> {{ app_label }}{% endblock %}
+{% block content %}<main id="content" class="combined-twap"><div class="page-heading"><div><h1>{{ app_label }} — Signals</h1><p>Completed UTC candles · independent scheduled-entry decisions · simulation only</p></div></div>
+<p id="combined-message" role="status" aria-live="polite"></p>
+{% if status.active_shortlist_version %}<button id="combined-refresh" {{ 'disabled' if status.active_job else '' }}>Refresh signals</button>{% else %}<p><a href="{{ root }}/notes">Publish a shortlist first.</a></p>{% endif %}
+{% if status.active_job %}<p>{{ status.active_job.status }} · {{ status.active_job.job_id }}</p><button id="combined-cancel" data-job="{{ status.active_job.job_id }}">Cancel refresh</button>{% endif %}
+{% if snapshot %}<p>Cutoff {{ snapshot.cutoff_date }} · {{ snapshot.completion_status }} · {{ status.current_snapshot.freshness.state }}</p>
+<div class="table-scroll"><table><thead><tr><th>Parameter</th><th>Benchmark</th><th>Next open</th><th>Explanation</th></tr></thead><tbody>{% for result in snapshot.results %}<tr><td>{{ result.parameter.parameter_id }}</td><td>{{ result.parameter.benchmark_symbol }}</td><td>{{ result.state }}</td><td>{{ result.reason }}</td></tr>{% for event in result.events if event.busy_until>=snapshot.cutoff_date or event.signal_date==snapshot.cutoff_date %}<tr><td>{{ event.signal_date }} · {{ event.direction }}</td><td>{{ event.position_side }}</td><td>{{ 'Accepted' if event.accepted else 'Blocked' }} · {{ event.busy_until }}</td><td>{% for c in event.candidates %}{{ c.symbol }}: {{ c.activation_date }}; opens {{ c.opens|join(', ') }}; exit {{ c.exit_date }}<br>{% endfor %}</td></tr>{% endfor %}{% endfor %}</tbody></table></div>{% else %}<p>No valid stored snapshot.</p>{% endif %}
+</main>{% endblock %}

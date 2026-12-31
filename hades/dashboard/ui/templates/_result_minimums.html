@@ -1,0 +1,7 @@
+{% macro result_minimums(filters=none, mean='min_mean', worst='min_worst', completed='min_completed', attribute='name') %}
+  <details class="desk-more"><summary>Result thresholds</summary><div class="filterbar">
+  {% for label, key, default_value in [('Min mean %', mean, '0'), ('Min median %', 'min_median', '0'), ('Min worst %', worst, '-20'), ('Min completed', completed, '5')] %}
+  <label>{{ label }}<input {{ attribute }}="{{ key }}" type="number" {% if key == completed %}min="0" step="1"{% else %}step="any" placeholder="%"{% endif %} value="{{ filters.get(key, default_value) if filters is not none else default_value }}"></label>
+  {% endfor %}
+  </div></details>
+{% endmacro %}

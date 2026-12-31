@@ -1,0 +1,25 @@
+{% extends "_shell.html" %}
+
+{% block title %}Legacy / Testing · Hades{% endblock %}
+{% block assets %}
+<link rel="stylesheet" href="/static/portfolio.css">
+{% endblock %}
+{% set main_id = 'legacy-main' %}
+{% block skip_label %}Skip to legacy destinations{% endblock %}
+{% block navigation %}{{ sidebar_navigation('live', research_apps, '', live_apps, '', views, 'legacy') }}{% endblock %}
+{% block breadcrumb %}Portfolio <span>/</span> Legacy / Testing{% endblock %}
+{% block content %}
+<main id="legacy-main" class="portfolio-shell">
+
+    <h1>Legacy / Testing</h1>
+    <p>These existing manual and operational pages retain their original data and rules. Their amounts are separate from the Simulation portfolio.</p>
+    <section class="portfolio-panel" aria-labelledby="manual-title">
+      <h2 id="manual-title">Manual tracking</h2>
+      <ul><li><a href="/live/track">Tracked records</a></li><li><a href="/live/track/history">Action history</a></li><li><a href="/live/track/configuration">Tracker configuration</a></li></ul>
+    </section>
+    <section class="portfolio-panel" aria-labelledby="foundation-title">
+      <h2 id="foundation-title">Operational foundation</h2>
+      <ul><li><a href="/live/overview">Action board</a></li><li><a href="/live/overlap">Signal overlap</a></li><li><a href="/live/strategies">Strategies</a></li><li><a href="/live/symbols">Symbols / Positions (legacy)</a></li><li><a href="/live/backtests">Backtests</a></li><li><a href="/live/history">History</a></li></ul>
+    </section>
+  </main>
+{% endblock %}

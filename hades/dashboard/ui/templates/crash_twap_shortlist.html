@@ -1,0 +1,319 @@
+{% from "_shortlist_reset.html" import reset_control %}
+{% set batch = shortlist_batch %}
+{% set status = shortlist_status %}
+{% set previous = status.last_published %}
+{% set api = api_root ~ '/shortlists' %}
+{% if artifact_warning %}<div class="empty error-state" role="status">
+<h2>Current Crash TWAP artifact unavailable</h2>
+<p>{{ artifact_warning }}</p>
+<p>Saved notes, comparisons, and published versions remain available. New reviews and publication require a compatible completed artifact.</p>
+</div>{% endif %}
+<section id="ct-shortlist" aria-labelledby="ct-shortlist-heading">
+  <h2 id="ct-shortlist-heading" tabindex="-1">Notes / Shortlist</h2>
+  <p>Saving a Shortlisted review selects a parameter for the next batch. Publishing freezes the complete selection and research settings in an immutable input manifest. A separate live evaluation reads that manifest. Publication is not strategy approval, an order, or a position update.</p>
+  <div class="ct-snapshot-grid">
+    <article class="panel">
+      <div class="ct-panel-head">
+<h3>Last published snapshot</h3>
+<strong>{{ 'Active' if status.active else 'Not active' }}</strong>
+</div>
+      {% if previous %}
+      <dl class="ct-facts">
+<dt>Version</dt>
+<dd>
+<code>{{ previous.shortlist_version }}</code>
+</dd>
+<dt>Published (UTC)</dt>
+<dd>{{ previous.created_at }}</dd>
+<dt>Parameters / benchmarks</dt>
+<dd>{{ previous.parameters|length }} / {{ previous.parameters|map(attribute='benchmark_symbol')|unique|list|length }}</dd>
+<dt>Frozen altcoin universe</dt>
+<dd>{{ previous.parameters[0].altcoins|length }} symbols · {{ previous.parameters[0].altcoins|join(', ') }}</dd>
+<dt>Excluded symbols</dt>
+<dd>{{ previous.parameters[0].exclude_symbols|join(', ') or 'None' }}</dd>
+<dt>Replay start / live policy</dt>
+<dd>{{ previous.replay_start_date }} · {{ previous.decision_policy.policy_version }}</dd>
+<dt>Source artifact</dt>
+<dd>
+<code>{{ previous.source_artifact.artifact_id }}</code> · schema {{ previous.source_artifact.artifact_schema_version }} · {{ previous.source_artifact.methodology_version }}</dd>
+<dt>Source generation</dt>
+<dd>{{ previous.source_artifact.generated_at }}</dd>
+<dt>Source path</dt>
+<dd>
+<code>{{ previous.source_artifact.artifact_path }}</code>
+</dd>
+<dt>Decision timing</dt>
+<dd>Next UTC open, {{ previous.decision_policy.target_open_offset_days }} day offset · missing inputs {{ previous.decision_policy.missing_input_policy }} · historical evidence {{ previous.decision_policy.historical_evidence_policy }}</dd>
+<dt>Source SHA-256</dt>
+<dd>
+<code>{{ previous.source_artifact.artifact_sha256 }}</code>
+</dd>
+</dl>
+      <p>
+<a href="{{ api }}/versions/{{ previous.shortlist_version }}">Manifest</a>{% if status.last_artifact_saved %} · <a href="{{ api }}/versions/{{ previous.shortlist_version }}/artifact">Archived DuckDB</a>{% endif %} · <a href="{{ api }}/versions/{{ previous.shortlist_version }}/review">Batch review receipt</a>
+</p>
+      {% if status.active %}<button type="button" id="ct-deactivate" class="danger-button">Deactivate active shortlist</button>{% endif %}
+      {% else %}<p>No Crash TWAP snapshot has been published in this {{ mode }} mode.</p>{% endif %}
+      <p class="small">Replacement and deactivation retain earlier versions and the last publication.</p>
+    </article>
+    <article class="panel">
+      <div class="ct-panel-head">
+<h3>Entire current shortlisted batch</h3>
+<strong>{{ 'Already published' if batch.already_published else 'Ready for review' if batch.can_publish else 'Needs attention' }}</strong>
+</div>
+      <dl class="ct-facts">
+<dt>Parameters / benchmarks / altcoins</dt>
+<dd>{{ batch.count }} / {{ batch.benchmark_count }} / {{ batch.candidate_universe_count }}</dd>
+<dt>Changes from last publication</dt>
+<dd>{{ batch.added|length }} added · {{ batch.removed|length }} removed · {{ batch.retained|length }} retained</dd>
+<dt>Older individual reviews</dt>
+<dd>{{ batch.review_changed_count }}</dd>
+<dt>Replay start / live policy</dt>
+<dd>{{ batch.replay_start_date or 'N/A' }} · {{ batch.decision_policy.policy_version }}</dd>
+<dt>Decision timing</dt>
+<dd>Next UTC open, {{ batch.decision_policy.target_open_offset_days }} day offset · missing inputs {{ batch.decision_policy.missing_input_policy }} · historical evidence {{ batch.decision_policy.historical_evidence_policy }}</dd>
+<dt>Source artifact</dt>
+<dd>{% if batch.source_artifact %}<code>{{ batch.source_artifact.artifact_id }}</code> · schema {{ batch.source_artifact.artifact_schema_version }} · {{ batch.source_artifact.methodology_version }}{% else %}N/A{% endif %}</dd>
+<dt>Source generation (UTC)</dt>
+<dd>{{ batch.source_artifact.generated_at if batch.source_artifact else 'N/A' }}</dd>
+<dt>Source path</dt>
+<dd>
+<code>{{ batch.source_artifact.artifact_path if batch.source_artifact else 'N/A' }}</code>
+</dd>
+<dt>Source SHA-256</dt>
+<dd>
+<code>{{ batch.source_artifact.artifact_sha256 if batch.source_artifact else 'N/A' }}</code>
+</dd>
+<dt>Batch ID</dt>
+<dd>
+<code>{{ batch.batch_id }}</code>
+</dd>
+</dl>
+      <p>
+<strong>All {{ batch.count }} saved Shortlisted parameters</strong> are included across every note page. Filters and pagination below never change publication scope.</p>
+      <p>Confirmation checks every identity and the exact source bytes, archives the dataset and review receipt, then activates one manifest. Any changed note, dataset, or active pointer requires a fresh preview.</p>
+      <button type="button" id="ct-publish-batch" class="primary" data-batch-id="{{ batch.batch_id }}" data-pointer="{{ batch.expected_pointer }}" data-count="{{ batch.count }}" data-added="{{ batch.added|length }}" data-removed="{{ batch.removed|length }}" data-retained="{{ batch.retained|length }}" data-source-id="{{ batch.source_artifact.artifact_id if batch.source_artifact else '' }}" data-source-path="{{ batch.source_artifact.artifact_path if batch.source_artifact else '' }}" data-source-generation="{{ batch.source_artifact.generated_at if batch.source_artifact else '' }}" data-source-sha="{{ batch.source_artifact.artifact_sha256 if batch.source_artifact else '' }}" data-replacing="{{ 'true' if status.active else 'false' }}" {{ 'disabled' if not batch.can_publish else '' }}>{{ 'Current batch is already published' if batch.already_published else 'Review and replace published snapshot' if status.active else 'Review and publish batch' }}</button>
+      <button type="button" id="ct-refresh-batch">Refresh batch preview</button>
+      {% if live_handoff_available %}<p>
+<a href="/live/crash-twap">Open Crash TWAP Live →</a>
+</p>{% else %}<p class="ct-disabled-handoff" aria-disabled="true">Crash TWAP Live dashboard handoff is not installed yet. The standalone live CLI can evaluate a published manifest.</p>{% endif %}
+    </article>
+  </div>
+  {% if batch.errors %}<article class="panel ct-validation" aria-labelledby="ct-validation-heading">
+<h3 id="ct-validation-heading">All batch validation problems · {{ batch.errors|length }}</h3>
+<p>The active publication remains unchanged until every problem is resolved. Invalid members are shown in the full batch table below.</p>
+<ul>{% for issue in batch.errors %}<li>{{ issue }}</li>{% endfor %}</ul>
+</article>{% endif %}
+  <article class="panel" aria-labelledby="ct-missing-heading">
+<h3 id="ct-missing-heading">Missing saved parameters</h3>
+<p>This checks every saved review state and page. Verified absent identities can be moved together to Candidate with the tag <strong>Missing from current artifact</strong>. Notes, other tags, review provenance, and published versions remain.</p>
+<p>{{ missing_parameters.count }} to update.</p>
+<button type="button" id="ct-mark-missing" data-snapshot-id="{{ missing_parameters.snapshot_id or '' }}" {{ 'disabled' if not missing_parameters.count or missing_parameters.error else '' }}>Move all missing to Candidate + tag ({{ missing_parameters.count }})</button>{% if missing_parameters.error %}<p class="ct-action-error" role="status">Presence unknown: {{ missing_parameters.error }}</p>{% elif not missing_parameters.count %}<p>No saved identities need cleanup.</p>{% endif %}
+  {{ reset_control(shortlist_reset, 'crash-twap', 'Crash TWAP') }}
+</article>
+  <article class="panel ct-batch-members" aria-labelledby="ct-members-heading">
+<h3 id="ct-members-heading">Every current batch identity · {{ batch.count }}</h3>
+<p>Benchmark symbols provide crash context; altcoins are the candidate universe. Fractions are shown alongside percentages.</p>
+<div class="ct-table-wrap" tabindex="0" role="region" aria-label="Entire current Crash TWAP shortlisted batch">
+<table>
+<thead>
+<tr>
+<th>Benchmark / exact ID</th>
+<th>Crash and ranking</th>
+<th>Retest and admission</th>
+<th>Entry and horizon</th>
+<th>Fixed policies and frozen universe</th>
+<th>Validation / review</th>
+</tr>
+</thead>
+<tbody>
+  {% for item in batch.parameters %}<tr class="{{ 'ct-invalid-member' if item.problem else '' }}">
+<td>
+<strong>{{ item.benchmark_symbol|default('Invalid saved identity') }}</strong>
+<br>
+<code>{{ item.token }}</code>
+</td>
+<td>{% if item.crash_threshold is defined %}Threshold {{ item.crash_threshold }} ({{ item.crash_threshold * 100 }}%)<br>Window {{ item.crash_window_days }} days<br>Crash-day volume top {{ item.crash_day_volume_top_n }}{% else %}N/A{% endif %}</td>
+<td>{% if item.retest_tolerance is defined %}Retest window {{ item.retest_window_days }} days<br>Tolerance {{ item.retest_tolerance }} ({{ item.retest_tolerance * 100 }}%)<br>Breadth {{ item.breadth_threshold }} ({{ item.breadth_threshold * 100 }}%)<br>Admission {{ item.post_signal_candidate_window_days }} days{% else %}N/A{% endif %}</td>
+<td>{% if item.open_entry_split_days is defined %}Delay {{ item.open_entry_delay_days }} {{ 'day' if item.open_entry_delay_days == 1 else 'days' }}<br>{{ item.open_entry_split_days }} open {{ 'slice' if item.open_entry_split_days == 1 else 'slices' }}<br>Forward horizon {{ item.forward_window_days }} days after final slice{% else %}N/A{% endif %}</td>
+<td>{% if item.altcoins is defined %}{{ item.source_timeframe }} · {{ item.methodology_version }}<br>Overlap {{ 'allowed' if item.allow_overlapping_events else 'not allowed' }} · {{ item.return_mode }} returns<br>Basket notional {{ item.basket_notional }} · missing prices {{ 'filled' if item.fill_missing_prices else 'observed only' }}<br>Activation-day entry {{ 'included' if item.include_activation_date_in_open_entry else 'excluded' }}<details>
+<summary>Frozen universe · {{ item.altcoins|length }} altcoins</summary>
+<p>{{ item.altcoins|join(', ') }}</p>
+<p>Excluded: {{ item.exclude_symbols|join(', ') or 'None' }}</p>
+</details>{% else %}N/A{% endif %}</td>
+<td>{{ item.problem or 'Present and validated' }}{% if item.review_changed %}<br>Individual review used an older or unrecorded artifact{% endif %}<br>
+<button type="button" class="ct-review" data-token="{{ item.token }}">Edit note</button>
+</td>
+</tr>{% else %}<tr>
+<td colspan="6">No Shortlisted identities. Select parameters in Strategy Results.</td>
+</tr>{% endfor %}
+  </tbody>
+</table>
+</div>
+  {% if batch.added %}<details>
+<summary>Added IDs · {{ batch.added|length }}</summary>
+<ul>{% for token in batch.added %}<li>
+<code>{{ token }}</code>
+</li>{% endfor %}</ul>
+</details>{% endif %}
+  {% if batch.removed %}<details>
+<summary>Removed IDs · {{ batch.removed|length }}</summary>
+<ul>{% for token in batch.removed %}<li>
+<code>{{ token }}</code>
+</li>{% endfor %}</ul>
+</details>{% endif %}
+  {% if batch.retained %}<details>
+<summary>Retained IDs · {{ batch.retained|length }}</summary>
+<ul>{% for token in batch.retained %}<li>
+<code>{{ token }}</code>
+</li>{% endfor %}</ul>
+</details>{% endif %}</article>
+  <article class="panel" aria-labelledby="ct-history-heading">
+<h3 id="ct-history-heading">Immutable snapshot history</h3>
+<div class="ct-version-history">{% for version in status.versions %}<div>
+<code>{{ version.shortlist_version }}</code>
+<span>{{ version.parameter_count }} parameters · {{ version.benchmark_count }} benchmarks · {{ version.created_at }}{% if version.is_active %} · active{% endif %}</span>
+<span>
+<a href="{{ api }}/versions/{{ version.shortlist_version }}">Manifest</a>{% if version.artifact_saved %} · <a href="{{ api }}/versions/{{ version.shortlist_version }}/artifact">Dataset</a>{% endif %}{% if version.batch_review_saved %} · <a href="{{ api }}/versions/{{ version.shortlist_version }}/review">Review receipt</a>{% endif %}</span>
+</div>{% else %}<p>No saved Crash TWAP versions in this mode.</p>{% endfor %}</div>
+</article>
+</section>
+<section class="panel" aria-labelledby="ct-notes-heading">
+<h2 id="ct-notes-heading" tabindex="-1">Saved research notes · filtered view</h2>
+<p>These filters affect only the notes table. The complete publication batch above is independent of this page.</p>
+<form method="get" class="ct-note-filter">
+<label>State<select name="review_state">
+<option value="">All</option>{% for x in ['candidate','reviewing','shortlisted','rejected'] %}<option value="{{ x }}" {{ 'selected' if filters.review_state==x }}>{{ x|capitalize }}</option>{% endfor %}</select>
+</label>
+<label>Tag<input name="tag" maxlength="40" value="{{ filters.tag|default('') }}">
+</label>
+<label>Search note or benchmark<input name="q" maxlength="200" value="{{ filters.q|default('') }}">
+</label>
+<label>Rows per page<select name="page_size">{% for size in [5,10,25,50] %}<option value="{{ size }}" {{ 'selected' if filters.page_size|default('25')|string==size|string }}>{{ size }}</option>{% endfor %}</select>
+</label>
+<button type="submit">Filter</button>
+<a class="button-link" href="{{ root }}/notes">Clear</a>
+</form>
+<p>{{ data.total }} matching notes · page {{ data.page }} of {{ data.pages }}</p>
+<div class="ct-table-wrap" tabindex="0" role="region" aria-label="Filtered Crash TWAP notes">
+<table>
+<thead>
+<tr>
+<th>Benchmark / saved identity</th>
+<th>State / tags</th>
+<th>Note</th>
+<th>Artifact state / review provenance</th>
+<th>Edit</th>
+</tr>
+</thead>
+<tbody>{% for n in data.rows %}<tr>
+<td>
+<strong>{{ n.benchmark_symbol }}</strong>
+<br>
+<code>{{ n.parameter_token }}</code>{% if n.saved_key %}<dl class="ct-note-identity">
+<dt>Config ID</dt>
+<dd>
+<code>{{ n.saved_key.config_id }}</code>
+</dd>
+<dt>Crash</dt>
+<dd>{{ n.saved_key.crash_threshold }} ({{ n.saved_key.crash_threshold * 100 }}%) / {{ n.saved_key.crash_window_days }} days · top {{ n.saved_key.crash_day_volume_top_n }}</dd>
+<dt>Retest</dt>
+<dd>{{ n.saved_key.retest_window_days }} days / tolerance {{ n.saved_key.retest_tolerance }} ({{ n.saved_key.retest_tolerance * 100 }}%) / breadth {{ n.saved_key.breadth_threshold }} ({{ n.saved_key.breadth_threshold * 100 }}%)</dd>
+<dt>Admission</dt>
+<dd>{{ n.saved_key.post_signal_candidate_window_days }} days</dd>
+<dt>Entry</dt>
+<dd>{{ n.saved_key.open_entry_delay_days }}-day delay / {{ n.saved_key.open_entry_split_days }} {{ 'slice' if n.saved_key.open_entry_split_days == 1 else 'slices' }} / {{ n.saved_key.forward_window_days }}-day horizon</dd>
+</dl>{% endif %}</td>
+<td>{{ n.state|capitalize }}<br>{{ n.tags|join(', ') or 'No tags' }}</td>
+<td class="ct-note-text">{{ n.note or 'No note text.' }}</td>
+<td>{% if n.artifact_status=='current' %}Current result and review{% elif n.artifact_status=='older_review' %}Present · older review{% elif n.artifact_status=='verified_missing' %}Verified missing from current artifact{% elif n.artifact_status=='artifact_unavailable' %}Artifact unavailable · presence unknown{% elif n.artifact_status=='identity_changed' %}Current result identity differs from saved review{% else %}Invalid saved identity{% endif %}<br>Reviewed artifact <code>{{ n.artifact_sweep_id or 'Unrecorded' }}</code>
+<br>Generated {{ n.artifact_generated_at or 'Unrecorded' }}<br>Updated {{ n.updated_at }} · v{{ n.version }}</td>
+<td>{% if n.artifact_status in ['current','older_review'] %}<a href="{{ root }}/detail/{{ n.parameter_token }}">Current result</a>
+<br>{% endif %}<button type="button" class="ct-review" data-token="{{ n.parameter_token }}" {{ 'disabled' if n.artifact_status=='invalid_identity' else '' }}>Edit note</button>
+</td>
+</tr>{% else %}<tr>
+<td colspan="5">No saved reviews match these filters. The full batch above may still contain Shortlisted parameters.</td>
+</tr>{% endfor %}</tbody>
+</table>
+</div>{{ pager(data) }}</section>
+<p id="ct-notes-message" class="ct-action-message" role="status" aria-live="polite" hidden>
+</p>
+<dialog id="ct-batch-dialog" aria-labelledby="ct-batch-title" aria-describedby="ct-batch-description">
+<form id="ct-batch-form">
+<h2 id="ct-batch-title">Confirm entire Crash TWAP batch</h2>
+<p id="ct-batch-description">
+</p>
+<dl class="ct-confirm-facts">
+<dt>Whole batch</dt>
+<dd id="ct-confirm-count">
+</dd>
+<dt>Changes</dt>
+<dd id="ct-confirm-diff">
+</dd>
+<dt>Source artifact ID</dt>
+<dd>
+<code id="ct-confirm-source-id">
+</code>
+</dd>
+<dt>Source path</dt>
+<dd>
+<code id="ct-confirm-source-path">
+</code>
+</dd>
+<dt>Source generated (UTC)</dt>
+<dd id="ct-confirm-generation">
+</dd>
+<dt>Source SHA-256</dt>
+<dd>
+<code id="ct-confirm-sha">
+</code>
+</dd>
+<dt>Batch ID</dt>
+<dd>
+<code id="ct-confirm-batch-id">
+</code>
+</dd>
+<dt>Expected pointer</dt>
+<dd>
+<code id="ct-confirm-pointer">
+</code>
+</dd>
+</dl>
+<p>This archives the validated research bytes and review receipt, then activates one immutable input manifest. No live evaluation, order, or position update occurs.</p>
+<p id="ct-batch-error" class="ct-action-error" role="alert" hidden>
+</p>
+<div class="ct-actions">
+<button type="submit">Confirm review and publish</button>
+<button type="button" class="ct-dialog-cancel">Cancel</button>
+<button type="button" class="ct-dialog-refresh">Refresh preview</button>
+</div>
+</form>
+</dialog>
+<dialog id="ct-missing-dialog" aria-labelledby="ct-missing-title" aria-describedby="ct-missing-description">
+<form id="ct-missing-form">
+<h2 id="ct-missing-title">Confirm missing-parameter cleanup</h2>
+<p id="ct-missing-description">
+</p>
+<p>All saved states and pages are checked. Verified absent identities become Candidate with the missing-artifact tag; notes, other tags, provenance, and published versions remain.</p>
+<p id="ct-missing-error" class="ct-action-error" role="alert" hidden>
+</p>
+<div class="ct-actions">
+<button type="submit">Confirm cleanup</button>
+<button type="button" class="ct-dialog-cancel">Cancel</button>
+<button type="button" class="ct-dialog-refresh">Refresh preview</button>
+</div>
+</form>
+</dialog>
+<dialog id="ct-deactivate-dialog" aria-labelledby="ct-deactivate-title" aria-describedby="ct-deactivate-description">
+<form id="ct-deactivate-form">
+<h2 id="ct-deactivate-title">Deactivate Crash TWAP shortlist</h2>
+<p id="ct-deactivate-description">Clear the active shortlist in this {{ mode }} mode? Saved manifests, datasets, reviews, and the last publication remain available.</p>
+<p id="ct-deactivate-error" class="ct-action-error" role="alert" hidden>
+</p>
+<div class="ct-actions">
+<button type="submit">Deactivate active shortlist</button>
+<button type="button" class="ct-dialog-cancel">Cancel</button>
+<button type="button" class="ct-dialog-refresh">Refresh preview</button>
+</div>
+</form>
+</dialog>

@@ -1,0 +1,71 @@
+/* Shared dashboard layout. Colors follow the pre-paint theme and chart palette. */
+:root {
+  --sidebar-width: 208px;
+  --page-gutter: clamp(16px, 2vw, 32px);
+  --topbar-height: 44px;
+  --research-topbar-height: 85px;
+}
+.sidebar { padding: 22px 14px; }
+.sidebar > .brand { margin: 0 0 22px; gap: 10px; }
+.sidebar .workspace-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  margin: 0 0 18px;
+  padding: 3px;
+  border-radius: 7px;
+}
+.sidebar .workspace-switch a { margin: 0; text-align: center; font-size: 12px; padding: 8px 4px; }
+.sidebar .nav-group-label, .sidebar .nav-subgroup-label { padding-inline: 10px; letter-spacing: .09em; }
+.sidebar .nav-link { min-height: 36px; padding: 8px 12px; border-radius: 5px; font-size: 13px; }
+.sidebar .nav-child { margin-left: 12px; font-size: 12px; }
+.sidebar > .theme-control { margin: auto 0 0; }
+#desk-destinations { margin-bottom: 22px; }
+#desk-destinations[hidden], .sidebar .nav-group[hidden], #desk-menu[hidden] { display: none; }
+.topbar .topbar-primary { width: 100%; min-height: 34px; justify-content: space-between; }
+.topbar .mode { white-space: nowrap; }
+.workspace { min-width: 0; }
+.workspace main { min-width: 0; }
+.workspace .page-heading { margin-block: 8px 18px; }
+.page-heading .eyebrow, .portfolio-shell header .muted:first-child { display: none; }
+.page-heading h1, .portfolio-shell header h1 { letter-spacing: -.035em; }
+.workspace .subtitle { max-width: 90ch; }
+.workspace .portfolio-shell { max-width: var(--content-max); margin: 0 auto; padding: 22px var(--page-gutter); }
+.workspace .portfolio-panel { border: 1px solid var(--line); background: var(--surface); border-radius: var(--radius-panel); }
+.portfolio-shell .portfolio-table, .table-wrap { max-width: 100%; overflow-x: auto; }
+.research-app-nav { overflow-y: hidden; }
+.workspace table { font-variant-numeric: tabular-nums; }
+.workspace .research-filters { position: static; }
+.desk-more { min-width: 0; }
+.desk-more > summary { cursor: pointer; color: var(--teal); font-weight: 650; padding: 8px 0; }
+.desk-more[open] { flex-basis: 100%; }
+.desk-more .filterbar { position: static; padding: 8px 0; margin: 0; }
+.workspace .portfolio-panel h2 { margin-top: 0; }
+@media (max-width: 800px) {
+  :root { --sidebar-width: 0px; }
+  .workspace { margin-left: 0; }
+  .sidebar { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 8px; padding: 10px var(--page-gutter); }
+  .sidebar > .brand { margin: 0; font-size: 16px; }
+  .sidebar > .brand img { width: 28px; height: 28px; }
+  .sidebar > .theme-control { position: static; min-width: 0; margin: 0; grid-column: 3; grid-row: 1; }
+  .sidebar > #desk-menu { grid-column: 2; grid-row: 1; }
+  .sidebar .workspace-switch { grid-row: 2; grid-column: 1/-1; margin: 0; }
+  .sidebar #desk-destinations { grid-column: 1/-1; grid-row: 3; margin: 0; }
+  .sidebar #desk-destinations .nav-group:not([hidden]) { display: flex; flex-wrap: wrap; gap: 4px; }
+  .sidebar nav .nav-link { white-space: normal; }
+  .topbar .breadcrumb { display: block; min-width: 0; }
+  .topbar .topbar-primary { gap: 6px; }
+  .workspace .portfolio-shell { padding: 14px var(--page-gutter); }
+}
+
+.portfolio-shell .portfolio-feedback { padding: 0; border: 0; display: flex; gap: 8px; align-items: baseline; }
+.portfolio-feedback p, #portfolio-loaded-at { margin-block: 4px; font-size: 12px; color: var(--muted); }
+.portfolio-metrics { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0; border-top: 1px solid var(--line); }
+.portfolio-metrics > div { grid-column: span 2; padding: 12px 10px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+.portfolio-metrics dt { color: var(--muted); font-size: 12px; font-weight: 550; }
+.portfolio-metrics dd { color: var(--ink); font-variant-numeric: tabular-nums; font-size: 15px; margin: 4px 0 0; }
+.portfolio-metrics > .primary-metric { grid-column: span 3; }
+.primary-metric dd { color: var(--teal); font-size: clamp(18px, 2vw, 27px); }
+@media (max-width: 600px) {
+  .portfolio-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .portfolio-metrics > div, .portfolio-metrics > .primary-metric { grid-column: span 1; padding: 10px 6px; }
+}

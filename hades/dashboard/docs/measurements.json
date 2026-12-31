@@ -1,0 +1,31 @@
+{
+  "machine": {
+    "logical_cpus": 32,
+    "ram_gib": 63.7
+  },
+  "idle": {
+    "seconds": 4.1,
+    "server_cpu_seconds": 0.0469,
+    "server_rss_peak_mib": 61.62,
+    "child_count_max": 1,
+    "child_rss_peak_mib": 7.72,
+    "calculation_interpreters_max": 0,
+    "http_requests": 0,
+    "http_median_ms": null,
+    "http_max_ms": null
+  },
+  "submit_ms": 5.56,
+  "slow_job_with_repeated_ui_reads": {
+    "seconds": 5.1,
+    "server_cpu_seconds": 0.2188,
+    "server_rss_peak_mib": 62.43,
+    "child_count_max": 3,
+    "child_rss_peak_mib": 45.09,
+    "calculation_interpreters_max": 1,
+    "http_requests": 19,
+    "http_median_ms": 11.09,
+    "http_max_ms": 24.4
+  },
+  "job_status": "completed",
+  "job_duration_seconds": 10.275718
+}

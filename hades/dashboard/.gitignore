@@ -1,0 +1,12 @@
+# Local app runtime; fixtures and configuration templates remain trackable.
+/data/runtime/
+/.venv/
+/venv/
+/.env
+/.pytest_cache/
+/.ruff_cache/
+/.coverage
+/htmlcov/
+**/__pycache__/
+*.py[cod]
+/.work/

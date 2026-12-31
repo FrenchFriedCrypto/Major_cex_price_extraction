@@ -1,0 +1,80 @@
+{% from "_live_compact_results.html" import historical_panel, metrics %}
+{{ historical_panel('crash-twap', 'Full closed candidate-trade sample', 'strategy return % (simple or log per parameter)') }}
+{% if live_view.decision_policy %}
+<details class="crash-shared-policy" data-expand-key="crash:decision-policy"><summary>Published live decision policy</summary><dl class="evidence-list">
+  {% for label, key in [('Policy version','policy_version'),('Target open offset (days)','target_open_offset_days'),('Missing input policy','missing_input_policy'),('Historical evidence policy','historical_evidence_policy')] %}<div><dt>{{ label }}</dt><dd>{{ live_view.decision_policy[key] }}</dd></div>{% endfor %}
+</dl></details>
+{% endif %}
+{% if live_view.shared_scope %}
+<details class="crash-shared-policy" data-expand-key="crash:shared-scope"><summary>Shared published universe and fixed research policies · {{ live_view.shared_scope.altcoins|length }} altcoins</summary>
+  <dl class="evidence-list"><div><dt>Frozen altcoins</dt><dd>{{ live_view.shared_scope.altcoins|join(', ') }}</dd></div><div><dt>Excluded symbols</dt><dd>{{ live_view.shared_scope.exclude_symbols|join(', ') if live_view.shared_scope.exclude_symbols else 'None' }}</dd></div>
+    <div><dt>Return mode</dt><dd>{{ live_view.shared_scope.return_mode }}</dd></div><div><dt>Overlapping events</dt><dd>{{ live_view.shared_scope.allow_overlapping_events }}</dd></div><div><dt>Fill missing prices</dt><dd>{{ live_view.shared_scope.fill_missing_prices }}</dd></div>
+    <div><dt>Basket notional</dt><dd>{{ live_view.shared_scope.basket_notional }}</dd></div><div><dt>Activation date in open entry</dt><dd>{{ live_view.shared_scope.include_activation_date_in_open_entry }}</dd></div><div><dt>Methodology</dt><dd>{{ live_view.shared_scope.methodology_version }}</dd></div><div><dt>Source timeframe</dt><dd>{{ live_view.shared_scope.source_timeframe }}</dd></div></dl>
+</details>
+{% endif %}
+<section class="crash-parameter-list" aria-label="Published Crash TWAP parameter identities">
+{% for row in live_view.parameter_cards %}
+<article class="live-parameter-block" data-parameter-id="{{ row.parameter_id }}" data-historical-identity='{{ row.identity.model_dump(mode="json")|tojson }}'>
+  <header class="live-parameter-head"><h3>{{ row.benchmark_symbol }} benchmark · Crash threshold {{ row.crash_threshold }} fraction over {{ row.crash_window_days }}d · {{ row.forward_window_days }}d horizon · {{ row.identity.return_mode }} strategy returns</h3>{{ badge(row.state, row.state) }}</header>
+  <p class="crash-config">Volume top {{ row.top_n }} · retest {{ row.retest_window_days }}d · tolerance {{ row.retest_tolerance }} fraction · breadth ≥{{ row.breadth_threshold }} fraction · admission {{ row.post_signal_candidate_window_days }}d · entry delay {{ row.delay_days }}d · {{ row.split_days }} open {{ 'slice' if row.split_days == 1 else 'slices' }}</p>
+  {% if not live_view.shared_scope %}<p class="crash-scope">Scope: {{ row.altcoin_count }} frozen altcoins ({{ row.identity.altcoins|join(', ') }}) · {{ row.identity.return_mode }} returns · exclusions {{ row.identity.exclude_symbols|join(', ') if row.identity.exclude_symbols else 'none' }} · overlap {{ row.identity.allow_overlapping_events }} · missing-price fill {{ row.identity.fill_missing_prices }} · activation-date entry {{ row.identity.include_activation_date_in_open_entry }} · basket notional {{ row.identity.basket_notional }}</p>{% endif %}
+  <p class="live-parameter-summary"><strong>{{ row.reason_code|replace('_',' ')|title if row.reason_code else 'Not evaluated' }}</strong>{% if row.historical %} <span class="parameter-callout">Historical snapshot only</span>{% endif %}{% if row.state == 'UNAVAILABLE' %} <span class="parameter-callout gap">Input or evaluation unavailable</span>{% endif %}</p>
+  {% if row.target_open_date and row.state == 'BUY' %}<p class="crash-target">Indicated next UTC open {{ row.target_open_date }} · scheduled date, not a current executable quote.</p>{% endif %}
+  {{ metrics('Completed candidate trades', 'strategy returns') }}
+  <div class="live-parameter-actions">
+    {% if live_view.current_snapshot and live_view.current_snapshot.attached and row.state != 'NOT EVALUATED' %}<button type="button" class="track-button" data-track-app="crash-twap" data-track-job="{{ live_view.current_snapshot.job_id }}" data-track-identity='{{ row.identity.model_dump(mode="json")|tojson }}'>Track reference</button>{% endif %}
+    <details class="parameter-evidence" data-expand-key="crash:parameter:{{ row.parameter_id }}"><summary>Details · complete configuration and diagnostics</summary>
+      <div class="live-parameter-diagnostics"><dl class="evidence-list">
+        <div><dt>Full immutable parameter ID</dt><dd class="mono">{{ row.parameter_id }}</dd></div>
+        <div><dt>Latest completed candle</dt><dd>{{ row.latest_completed_candle_date or 'Not evaluated' }}</dd></div>
+        <div><dt>Indicated target open</dt><dd>{{ row.target_open_date or 'None' }}</dd></div>
+        <div><dt>Stored observations</dt><dd>{{ row.event_count }} events · {{ row.candidate_count }} candidate observations</dd></div>
+        <div><dt>Full stored reason</dt><dd>{{ row.reason }}</dd></div>
+        <div><dt>Current research artifact</dt><dd>{{ row.research_state }} · may differ from this archived publication</dd></div>
+      </dl><details data-expand-key="crash:identity:{{ row.parameter_id }}"><summary>Full immutable research definition</summary><pre>{{ row.identity.model_dump(mode="json")|tojson(indent=2) }}</pre></details></div>
+    </details>
+    <a href="{{ row.inspect_href }}#crash-evidence">Inspect stored evidence →</a>
+    {% if row.research_state == 'current' %}<a href="/research/crash-twap/detail/{{ row.parameter_id }}">Current research detail (may differ from publication)</a>{% endif %}
+  </div>
+</article>
+{% else %}<div class="empty"><h2>No parameters match these filters</h2><p>The active publication is unchanged.</p><a class="button-link" href="/live/crash-twap">Reset filters</a></div>{% endfor %}
+</section>
+<nav class="pagination" aria-label="Parameter pages"><span>Page {{ live_view.page }} of {{ live_view.pages }}</span>{% if live_view.page > 1 %}<a href="{{ live_view.filters.url(page=live_view.page-1, parameter='', event='', event_page=1, candidate_page=1) }}">← Previous</a>{% endif %}{% if live_view.page < live_view.pages %}<a href="{{ live_view.filters.url(page=live_view.page+1, parameter='', event='', event_page=1, candidate_page=1) }}">Next →</a>{% endif %}</nav>
+{% if live_view.selected_parameter %}
+{% set selected = live_view.selected_parameter %}
+<section class="panel crash-evidence" id="crash-evidence" aria-labelledby="crash-evidence-title"><div class="panel-head"><div><p class="eyebrow">EXACT STORED PARAMETER</p><h2 id="crash-evidence-title">{{ selected.benchmark_symbol }} benchmark · {{ selected.forward_window_days }}d horizon</h2></div>{{ badge(selected.state, selected.state) }}</div>
+  <p class="small">Crash-day volume top {{ selected.top_n }} selects eligibility in the fixed denominator. The snapshot does not provide a numeric rank for each altcoin.</p>
+  {% if live_view.selected_coverage %}<details open data-expand-key="crash:coverage:{{ selected.parameter_id }}"><summary>Dependency coverage · {{ live_view.coverage_total }} symbols</summary><div class="crash-coverage-list">{% for item in live_view.selected_coverage %}<article><strong>{{ item.symbol }}</strong><span>{{ item.status }} · last completed day {{ item.last_completed_candle_date or 'missing' }}</span><p>{{ item.explanation }}</p></article>{% endfor %}</div>{% if live_view.coverage_omitted %}<p class="small">{{ live_view.coverage_omitted }} additional coverage rows omitted from this bounded display. Download the immutable snapshot for all dependencies.</p>{% endif %}</details>{% endif %}
+  <h3>Crash events · {{ live_view.event_total }}</h3>
+  {% for event in live_view.event_cards %}
+  <article class="crash-event-card">
+    <header><h4>Crash {{ event.crash_trigger_date }} · {{ event.stage }}</h4><span>{{ event.candidate_count }} candidates</span></header>
+    <p>Signal {{ event.signal_date or 'none' }} · breadth {{ event.retested_count }}/{{ event.denominator_count }}{% if event.observed_breadth is not none %} ({{ event.observed_breadth }} fraction){% endif %}{% if event.coverage != 'complete' %} · coverage {{ event.coverage }}{% endif %}</p>
+    <div class="live-parameter-actions">{% if live_view.current_snapshot and live_view.current_snapshot.attached %}<button type="button" class="track-button" data-track-app="crash-twap" data-track-job="{{ live_view.current_snapshot.job_id }}" data-track-identity='{{ selected.identity.model_dump(mode="json")|tojson }}' data-track-event="{{ event.event_id }}">Track event</button>{% endif %}<details data-expand-key="crash:event:{{ event.event_id }}"><summary>Details · retest, admission and diagnostics</summary><dl class="evidence-list">
+      <div><dt>Full event ID</dt><dd class="mono">{{ event.event_id }}</dd></div><div><dt>Benchmark</dt><dd>{{ event.benchmark_symbol }}</dd></div>
+      <div><dt>Breadth</dt><dd>{{ event.observed_breadth if event.observed_breadth is not none else 'Missing expected evidence' }}</dd></div>
+      <div><dt>Admission through</dt><dd>{{ event.admission_end_date or 'Inapplicable until signaled' }}</dd></div>
+      <div><dt>New breadth signal at cutoff</dt><dd>{{ event.new_breadth_signal }}</dd></div><div><dt>Coverage</dt><dd>{{ event.coverage }}</dd></div>
+      <div><dt>Full explanation</dt><dd>{{ event.explanation }}</dd></div>
+    </dl></details><a href="{{ event.inspect_href }}#crash-candidates">Inspect candidates →</a></div>
+  </article>
+  {% else %}<p class="small">{% if selected.state in ['BUY','NO BUY'] %}No crash events in this completed replay.{% elif selected.state == 'UNAVAILABLE' %}Crash events unavailable because this evaluation lacked complete inputs.{% else %}Crash events have not been evaluated for this publication.{% endif %}</p>{% endfor %}
+  <nav class="pagination" aria-label="Crash event pages"><span>Event page {{ live_view.event_page }} of {{ live_view.event_pages }}</span>{% if live_view.event_page > 1 %}<a href="{{ live_view.filters.url(parameter=selected.parameter_id, event='', event_page=live_view.event_page-1, candidate_page=1) }}#crash-evidence">← Previous events</a>{% endif %}{% if live_view.event_page < live_view.event_pages %}<a href="{{ live_view.filters.url(parameter=selected.parameter_id, event='', event_page=live_view.event_page+1, candidate_page=1) }}#crash-evidence">Next events →</a>{% endif %}</nav>
+  {% if live_view.selected_event %}
+  <section id="crash-candidates" aria-labelledby="crash-candidates-title"><h3 id="crash-candidates-title">Candidates for crash {{ live_view.selected_event.crash_trigger_date }} · {{ live_view.candidate_total }}</h3>{% if live_view.current_snapshot and live_view.current_snapshot.attached %}<button type="button" class="track-button" data-track-app="crash-twap" data-track-job="{{ live_view.current_snapshot.job_id }}" data-track-identity='{{ selected.identity.model_dump(mode="json")|tojson }}' data-track-event="{{ live_view.selected_event.event_id }}">Track this event</button>{% endif %}
+    {% for candidate in live_view.candidate_cards %}
+    <article class="crash-candidate-card"><header><h4>{{ candidate.altcoin_symbol }} · {{ candidate.stage }}</h4><span>Coverage {{ candidate.coverage }}</span></header>
+      <p>Indicated next UTC open {{ candidate.target_open_date or 'none scheduled' }} · expected exit {{ candidate.expected_exit_date }}{% if candidate.coverage == 'partial' %} · partial schedule evidence{% elif candidate.coverage == 'unavailable' %} · candidate evidence unavailable{% endif %}</p>
+      <details data-expand-key="crash:candidate:{{ live_view.selected_event.event_id }}:{{ candidate.altcoin_symbol }}"><summary>Details · retest, activation and open schedule</summary><dl class="evidence-list">
+        <div><dt>Event ID</dt><dd class="mono">{{ live_view.selected_event.event_id }}</dd></div>
+        <div><dt>First retest</dt><dd>{{ candidate.first_retest_date }}</dd></div><div><dt>Activation</dt><dd>{{ candidate.activation_date }}{% if candidate.new_candidate_activation %} · new at cutoff{% endif %}</dd></div>
+        <div><dt>Scheduled UTC open slices</dt><dd>{{ candidate.scheduled_count }} from {{ candidate.scheduled_start_date }} through {{ candidate.scheduled_end_date }}<br>{{ candidate.scheduled_slices|join(', ') }}{% if candidate.scheduled_omitted %} · {{ candidate.scheduled_omitted }} omitted; see immutable snapshot{% endif %}</dd></div>
+        <div><dt>Observed hypothetical opens and prices</dt><dd>{% for item in candidate.observed_slices %}{{ item.open_date }}: {{ item.open_price }}{% if not loop.last %}, {% endif %}{% else %}None yet{% endfor %}{% if candidate.observed_omitted %} · {{ candidate.observed_omitted }} omitted; see immutable snapshot{% endif %}</dd></div>
+        <div><dt>Full explanation</dt><dd>{{ candidate.explanation }}</dd></div>
+      </dl><p class="small">Scheduled and observed opens are historical evidence, not actual fill times or current executable prices.</p></details>
+    </article>
+    {% else %}<p class="small">No candidates for this event.</p>{% endfor %}
+    <nav class="pagination" aria-label="Candidate pages"><span>Candidate page {{ live_view.candidate_page }} of {{ live_view.candidate_pages }}</span>{% if live_view.candidate_page > 1 %}<a href="{{ live_view.filters.url(parameter=selected.parameter_id, event=live_view.selected_event.event_id, candidate_page=live_view.candidate_page-1) }}#crash-candidates">← Previous candidates</a>{% endif %}{% if live_view.candidate_page < live_view.candidate_pages %}<a href="{{ live_view.filters.url(parameter=selected.parameter_id, event=live_view.selected_event.event_id, candidate_page=live_view.candidate_page+1) }}#crash-candidates">Next candidates →</a>{% endif %}</nav>
+  </section>{% endif %}
+</section>
+{% endif %}

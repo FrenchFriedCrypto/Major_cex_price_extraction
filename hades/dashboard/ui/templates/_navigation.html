@@ -1,0 +1,42 @@
+{% macro link(href, label, active=false, child=false) -%}
+<a href="{{ href }}" class="nav-link {{ 'active' if active else 'secondary' }}{{ ' nav-child' if child }}"{% if active %} aria-current="page"{% endif %}>{{ label }}</a>
+{%- endmacro %}
+
+{% macro sidebar_navigation(workspace, research_apps, active_research_app, live_apps, active_live_app, live_views, active_live_view, live_summary_active=false, active_research_page='overview', portfolio_page='') -%}
+<nav class="workspace-switch" aria-label="Workspaces">
+  <a href="/portfolio"{% if workspace != 'research' %} class="active" aria-current="true"{% endif %}>Portfolio</a>
+  <a href="/research"{% if workspace == 'research' %} class="active" aria-current="true"{% endif %}>Research</a>
+</nav>
+<nav id="desk-destinations" aria-label="Main navigation">
+  {% if workspace != 'research' %}
+  <div class="nav-group">
+    <div class="nav-group-label">Simulation portfolio</div>
+    {% for key, label in [('overview','Overview'), ('positions','Positions'), ('activity','Activity'), ('settings','Settings')] %}
+    {{ link('/portfolio' if key == 'overview' else '/portfolio/' ~ key, label, portfolio_page == key or (key == 'positions' and portfolio_page in ['lot','basket'])) }}
+    {% endfor %}
+    {{ link('/signals', 'Signals', live_summary_active) }}
+    {% if live_summary_active or active_live_app %}
+      {% for key, app in live_apps.items() %}{{ link(app.href, app.label, active_live_app == key, true) }}{% endfor %}
+    {% endif %}
+    <div class="nav-subgroup-label">Tools</div>
+    {{ link('/legacy', 'Legacy / Testing', active_live_view|length > 0) }}
+  </div>
+  {% endif %}
+  <div class="nav-group"{% if workspace != 'research' %} hidden{% endif %}>
+    <div class="nav-group-label">Research applications</div>
+    {% for key, app in research_apps.items() %}
+      {% set target = app.get('pages', {}).get(active_research_page, app) if workspace == 'research' else app %}
+      {{ link(target.href, app.label, active_research_app == key) }}
+    {% endfor %}
+  </div>
+</nav>
+{%- endmacro %}
+
+{% macro research_app_navigation(app_label, pages, active_page) -%}
+<nav class="research-app-nav" aria-label="{{ app_label }} navigation">
+  {# Exclude retired quality tabs even in a still-running dashboard with the old page registries. #}
+  {% for page_key, page in pages.items() if page_key != 'quality' or app_label not in ['SpikeScope', 'Low Volatility', 'Dip', 'Crash TWAP'] %}
+  <a href="{{ page.href }}" class="research-app-nav-link {{ 'active' if active_page == page_key else '' }}"{% if active_page == page_key %} aria-current="page"{% endif %}>{{ page.label }}</a>
+  {% endfor %}
+</nav>
+{%- endmacro %}

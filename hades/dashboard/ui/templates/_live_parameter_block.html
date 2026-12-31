@@ -1,0 +1,28 @@
+{% macro parameter_block(row, job_id=none) -%}
+<article class="live-parameter-block" data-parameter-token="{{ row.token }}" data-symbol="{{ row.symbol }}" data-forward-days="{{ row.forward_days }}" data-window-days="{{ row.window_days }}" data-target-return-pct="{{ row.target_return_pct|price_display }}">
+  <header class="live-parameter-head">
+    <h3>Window {{ row.window_days }}d · Target {{ row.target_return_pct|price_display }}% · Horizon {{ row.forward_days }}d</h3>
+    <span class="badge parameter-state {{ 'actionable' if row.actionable else row.raw_state|lower|replace(' ', '-') }}" aria-label="Parameter state: {{ row.state_label }}">{{ row.state_label }}</span>
+  </header>
+  <p class="live-parameter-summary"><strong>{{ row.reason_code|replace('_', ' ')|capitalize if row.reason_code else 'Not evaluated' }}</strong>{% if row.overlap_detail %}<span class="parameter-callout overlap">{{ row.overlap_detail }}</span>{% elif row.input_gap_detail %}<span class="parameter-callout gap">{{ row.input_gap_detail }}</span>{% endif %}</p>
+  <dl class="live-historical-metrics" aria-label="Published research closed gross returns">
+    <div><dt>Completed</dt><dd data-metric="completed_count">Loading…</dd></div>
+    <div><dt>Median</dt><dd data-metric="median_return_pct">Loading…</dd></div>
+    <div><dt>Average</dt><dd data-metric="average_return_pct">Loading…</dd></div>
+    <div><dt>Worst</dt><dd data-metric="minimum_return_pct">Loading…</dd></div>
+  </dl>
+  <p class="live-metric-status" data-metric-status role="status">Loading published research…</p>
+  <div class="live-parameter-actions">
+    {% if job_id and row.raw_state != 'NOT EVALUATED' %}<button type="button" class="track-button" data-track-app="spikescope" data-track-job="{{ job_id }}" data-track-identity='{{ {'symbol':row.symbol, 'window_days':row.window_days, 'target_return_pct':row.target_return_pct, 'forward_days':row.forward_days}|tojson }}'>Track</button>{% endif %}
+    <details class="parameter-evidence" data-expand-key="spikescope:evidence:{{ row.token }}"><summary>Details · evidence and research</summary>
+      <div class="live-parameter-diagnostics">
+        <p><strong>Full live reason:</strong> {{ row.reason }}</p>
+        <dl class="evidence-list"><div><dt>Exact identity</dt><dd class="mono">{{ row.token }}</dd></div><div><dt>Completed candle</dt><dd>{{ row.latest_completed_candle_date or 'Unavailable' }}</dd></div><div><dt>Raw state</dt><dd>{{ row.raw_state }}</dd></div>{% if row.reason_code %}<div><dt>Reason code</dt><dd>{{ row.reason_code }}</dd></div>{% endif %}</dl>
+        {% if row.evidence_fields %}<h4>Structured live evidence</h4><dl class="evidence-list">{% for item in row.evidence_fields %}<div><dt>{{ item.label }}</dt><dd>{{ item.display_value }}</dd></div>{% endfor %}</dl>{% else %}<p>No structured evidence was stored for this result.</p>{% endif %}
+        <details class="raw-evidence" data-expand-key="spikescope:raw:{{ row.token }}"><summary>Raw evidence JSON</summary><pre>{{ row.evidence_json }}</pre></details>
+        <nav class="parameter-links" aria-label="Current research links"><a href="{{ row.detail_href }}">Current research detail (may differ from publication)</a><a href="{{ row.trade_viewer_href }}">Current Trade Viewer (may differ from publication)</a></nav>
+      </div>
+    </details>
+  </div>
+</article>
+{%- endmacro %}

@@ -1,0 +1,34 @@
+{% macro identity(item) -%}
+  {% if item.symbol is defined %}<strong>{{ item.symbol }}</strong> · volatility window {{ item.volatility_window_days }}d · minimum prior history {{ item.minimum_prior_history_windows }} windows · percentile threshold {{ item.percentile_threshold_pct }}% · forward horizon {{ item.forward_horizon_days }}d
+  {% else %}<strong>Identity needs review</strong> · <code>{{ item.token|default(item.parameter_token|default('Unknown token')) }}</code>{% endif %}
+{%- endmacro %}
+{% include 'low_volatility_sections/shortlist.html' %}
+<div class="research-grid notes-layout lv-panel-spaced">
+  <section class="panel research-notes-panel">
+    <div class="panel-head"><h2>Research notes</h2><span>{{ total }} matching · {{ mode }} mode</span></div>
+    <form method="get" class="filterbar lv-filterbar lv-note-filters" aria-label="Review note filters">
+      <label>Review state<select name="review_state"><option value="">All</option>{% for item in ['candidate','reviewing','shortlisted','rejected'] %}<option value="{{ item }}" {{ 'selected' if filters.review_state == item else '' }}>{{ item|capitalize }}</option>{% endfor %}</select></label>
+      <label>Tag<input name="tag" maxlength="40" value="{{ filters.tag or '' }}" placeholder="Exact tag"></label>
+      <div class="lv-filter-actions"><button type="submit" class="primary">Apply filters</button><a class="button-link" href="/research/low-volatility/notes">Clear all</a></div>
+    </form>
+    {% if notes %}
+    <div class="table-wrap research-table lv-notes-table" tabindex="0" role="region" aria-label="Filtered Low Volatility reviews">
+      <table><thead><tr><th>Exact identity</th><th>State / tags</th><th>Note</th><th>Artifact context</th><th>Updated</th><th>Edit</th></tr></thead><tbody>
+        {% for row in notes %}<tr>
+          <td>{% if row.artifact_status == 'current' %}<a href="/research/low-volatility/detail/{{ row.parameter_token|urlencode }}">{{ identity(row) }}</a>{% else %}{{ identity(row) }}{% endif %}<small class="subline snapshot-token"><code>{{ row.parameter_token }}</code></small></td>
+          <td><span class="badge muted">{{ row.state|capitalize }}</span><div>{% for tag in row.tags %}<span class="tag">{{ tag }}</span>{% else %}<span class="small">No tags</span>{% endfor %}</div></td>
+          <td>{{ row.note or 'No note text' }}</td>
+          <td><span class="badge {{ 'good' if row.artifact_status == 'current' else 'warn' }}">{{ row.artifact_status|replace('_',' ') }}</span><small class="subline">Review source {{ row.artifact_generated_at or 'not recorded' }}</small></td>
+          <td><time datetime="{{ row.updated_at }}">{{ row.updated_at }}</time> · v{{ row.version }}</td>
+          <td><button type="button" class="lv-review" data-key="{{ row.parameter_token }}" aria-label="Edit {{ row.parameter_token }}">Edit</button></td>
+        </tr>{% endfor %}
+      </tbody></table>
+    </div>
+    {% if notes_pages > 1 %}<nav class="pagination" aria-label="Review pages"><span>Page {{ notes_page }} of {{ notes_pages }}</span><div>{% if notes_page > 1 %}<a class="button-link" href="?{{ pager_filters|urlencode }}&page={{ notes_page-1 }}">Previous</a>{% endif %}{% if notes_page < notes_pages %}<a class="button-link" href="?{{ pager_filters|urlencode }}&page={{ notes_page+1 }}">Next</a>{% endif %}</div></nav>{% endif %}
+    {% else %}<div class="empty"><h3>No matching review notes</h3><p>Review an exact identity from Strategy Results or clear these filters. The batch above still includes all Shortlisted annotations.</p><a class="button-link" href="/research/low-volatility/results">Strategy Results →</a></div>{% endif %}
+  </section>
+  <section class="panel saved-comparisons-panel">
+    <div class="panel-head"><h2>Saved comparisons</h2></div>
+    {% for item in saved_comparisons %}<div class="annotation-row"><strong>{{ item.name }}</strong><span>{{ item.parameter_keys|length }} identities · version {{ item.version }}</span>{% if item.identity_status == 'current' %}<a href="/research/low-volatility/compare?{% for token in item.resolved_tokens %}key={{ token|urlencode }}&amp;{% endfor %}">Open comparison →</a>{% else %}<span class="small">{{ item.identity_status }}</span>{% endif %}</div>{% else %}<p class="empty-inline">No saved comparisons in this app mode.</p>{% endfor %}
+  </section>
+</div>

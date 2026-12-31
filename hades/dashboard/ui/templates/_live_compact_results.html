@@ -1,0 +1,68 @@
+{% macro historical_panel(app_id, sample='Full closed parameter-trade sample', unit='gross return %') -%}
+<section class="live-published-research" aria-label="Published research performance" data-historical-panel>
+  <div><h2>Published research</h2><p data-historical-summary role="status">Loading published research…</p><p class="small">{{ sample }} · metric unit: {{ unit }}</p></div>
+  <button type="button" data-historical-retry hidden>Retry research metrics</button>
+  <details data-expand-key="{{ app_id }}:provenance"><summary>Research provenance</summary><dl class="evidence-list" data-historical-provenance><div><dt>Status</dt><dd>Loading…</dd></div></dl></details>
+</section>
+{%- endmacro %}
+
+{% macro metrics(completed_label='Completed', unit='gross returns') -%}
+<dl class="live-historical-metrics" aria-label="Published research closed {{ unit }}">
+  <div><dt>{{ completed_label }}</dt><dd data-metric="completed_count">Loading…</dd></div>
+  <div><dt>Median</dt><dd data-metric="median_return_pct">Loading…</dd></div>
+  <div><dt>Average</dt><dd data-metric="average_return_pct">Loading…</dd></div>
+  <div><dt>Worst</dt><dd data-metric="minimum_return_pct">Loading…</dd></div>
+</dl>
+<p class="live-metric-status" data-metric-status role="status">Loading published research…</p>
+{%- endmacro %}
+
+{% macro low_volatility_block(row, job_id=none) -%}
+<article class="live-parameter-block" data-parameter-token="{{ row.token }}" data-symbol="{{ row.symbol }}" data-volatility-window-days="{{ row.volatility_window_days }}" data-minimum-prior-history-windows="{{ row.minimum_prior_history_windows }}" data-percentile-threshold-pct="{{ row.percentile_threshold_pct }}" data-forward-horizon-days="{{ row.forward_horizon_days }}">
+  <header class="live-parameter-head"><h3>{{ row.symbol }} · Volatility window {{ row.volatility_window_days }}d · Minimum prior history {{ row.minimum_prior_history_windows }} windows · Percentile threshold {{ row.percentile_threshold_pct }}% · Forward horizon {{ row.forward_horizon_days }}d</h3><span class="badge parameter-state {{ 'actionable' if row.actionable else row.raw_state|lower|replace(' ', '-') }}" aria-label="Parameter state: {{ row.state_label }}">{{ row.state_label }}</span></header>
+  <p class="live-parameter-summary"><strong>{{ row.reason_code|replace('_', ' ')|title if row.reason_code else 'Not evaluated' }}</strong>{% if row.overlap_detail %}<span class="parameter-callout overlap">{{ row.overlap_detail }}</span>{% endif %}</p>
+  {{ metrics() }}
+  <div class="live-parameter-actions">
+    {% if job_id and row.raw_state != 'NOT EVALUATED' %}<button type="button" class="track-button" data-track-app="low-volatility" data-track-job="{{ job_id }}" data-track-identity='{{ {'symbol':row.symbol, 'volatility_window_days':row.volatility_window_days, 'minimum_prior_history_windows':row.minimum_prior_history_windows, 'percentile_threshold_pct':row.percentile_threshold_pct, 'forward_horizon_days':row.forward_horizon_days}|tojson }}'>Track</button>{% endif %}
+    <details class="parameter-evidence" data-expand-key="low-volatility:evidence:{{ row.token }}"><summary>Details · evidence and diagnostics</summary>
+      <div class="live-parameter-diagnostics">
+        <h4>Volatility and expanding-history rank</h4>
+        <dl class="evidence-list">{% for item in row.evidence_fields if item.key in ['evaluated_close_usdt', 'annualized_realized_volatility_pct', 'prior_volatility_windows', 'percentile_numerator', 'volatility_history_percentile_pct', 'prior_median_volatility_pct', 'volatility_vs_prior_median_pct', 'volatility_vs_prior_median_unavailable_reason', 'raw_condition_met'] %}<div><dt>{{ item.label }}</dt><dd>{{ item.display_value }}</dd></div>{% endfor %}</dl>
+        <h4>Forward-horizon selection</h4>
+        <dl class="evidence-list">{% for item in row.evidence_fields if item.key in ['selected_for_horizon', 'overlap_suppressed', 'blocking_selected_date', 'blocked_until_date', 'expected_exit_date'] %}<div><dt>{{ item.label }}</dt><dd>{{ item.display_value }}</dd></div>{% endfor %}</dl>
+        <h4>Diagnostics</h4>
+        <dl class="evidence-list"><div><dt>Full live reason</dt><dd>{{ row.reason }}</dd></div><div><dt>Exact five-field identity</dt><dd class="mono">{{ row.token }}</dd></div><div><dt>Completed candle</dt><dd>{{ row.latest_completed_candle_date or 'Not evaluated' }}</dd></div><div><dt>Raw state</dt><dd>{{ row.raw_state }}</dd></div>{% for item in row.evidence_fields if item.key not in ['minimum_prior_history_windows', 'percentile_threshold_pct', 'evaluated_close_usdt', 'annualized_realized_volatility_pct', 'prior_volatility_windows', 'percentile_numerator', 'volatility_history_percentile_pct', 'prior_median_volatility_pct', 'volatility_vs_prior_median_pct', 'volatility_vs_prior_median_unavailable_reason', 'raw_condition_met', 'selected_for_horizon', 'overlap_suppressed', 'blocking_selected_date', 'blocked_until_date', 'expected_exit_date'] %}<div><dt>{{ item.label }}</dt><dd>{{ item.display_value }}</dd></div>{% endfor %}</dl>
+        {% if not row.evidence_fields %}<p>No structured evidence was stored for this result.</p>{% endif %}
+        <details class="raw-evidence" data-expand-key="low-volatility:raw:{{ row.token }}"><summary>Raw evidence JSON</summary><pre>{{ row.evidence_json }}</pre></details>
+      </div>
+    </details>
+    {% if row.detail_href %}<a href="{{ row.detail_href }}">Current research detail (may differ from publication)</a>{% else %}<span class="small">Current research {{ row.research_state }} · saved live evidence retained</span>{% endif %}
+  </div>
+</article>
+{%- endmacro %}
+
+{% macro dip_block(row, card, job_id=none) -%}
+<article class="live-parameter-block" data-parameter-token="{{ row.token }}" data-symbol="{{ row.symbol }}" data-analysis="{{ row.analysis }}" data-threshold-fraction="{{ row.threshold_fraction }}" data-horizon-days="{{ row.horizon_days }}" data-signal-mode="{{ row.signal_mode if row.signal_mode is not none else 'null' }}" data-crossings-only="{{ 'null' if row.crossings_only is none else 'true' if row.crossings_only else 'false' }}">
+  <header class="live-parameter-head"><h3>{{ row.analysis|replace('-', ' ')|title }} · Threshold {{ row.threshold_percent }}% · Horizon {{ row.horizon_days }}d{% if row.analysis == 'vol-threshold' %} · Signal mode {{ row.signal_mode if row.signal_mode is not none else 'Missing expected evidence' }} · Crossings only {{ 'Missing expected evidence' if row.crossings_only is none else 'True' if row.crossings_only else 'False' }}{% endif %}</h3><span class="badge parameter-state {{ 'actionable' if row.actionable else row.raw_state|lower|replace(' ', '-') }}" aria-label="Parameter state: {{ row.state_label }}">{{ row.state_label }}</span></header>
+  <p class="live-parameter-summary"><strong>{{ row.reason_code|replace('_', ' ')|title if row.reason_code else 'Not evaluated' }}</strong>{% if row.selection_status == 'suppressed' or row.blocker_event_date %}<span class="parameter-callout overlap">{% if row.selection_status %}Selection {{ row.selection_status }}.{% endif %} {% if row.blocker_event_date %}Blocking event {{ row.blocker_event_date }}{% if row.blocked_through_date %} through {{ row.blocked_through_date }}{% endif %}.{% endif %}</span>{% endif %}</p>
+  {{ metrics() }}
+  <div class="live-parameter-actions">
+    {% if job_id and row.raw_state != 'NOT EVALUATED' %}<button type="button" class="track-button" data-track-app="dip" data-track-job="{{ job_id }}" data-track-identity='{{ {'symbol':row.symbol, 'analysis':row.analysis, 'threshold_fraction':row.threshold_fraction, 'horizon_days':row.horizon_days, 'signal_mode':row.signal_mode, 'crossings_only':row.crossings_only}|tojson }}'>Track</button>{% endif %}
+    <details class="parameter-evidence" data-expand-key="dip:evidence:{{ row.token }}"><summary>Details · evidence and diagnostics</summary>
+      <div class="live-parameter-diagnostics">
+        {% set row_day = row.latest_completed_candle_date.isoformat() if row.latest_completed_candle_date else none %}
+        <dl class="evidence-list"><div><dt>Full live reason</dt><dd>{{ row.reason }}</dd></div><div><dt>Exact threshold fraction</dt><dd>{{ row.threshold_fraction }}</dd></div><div><dt>Complete six-field identity</dt><dd class="mono">{{ row.token }}</dd></div>{% if card.common_evidence.get('evaluated_day') != row_day %}<div><dt>Completed day in live result</dt><dd>{{ row_day or 'Not evaluated' }}</dd></div>{% endif %}<div><dt>Raw state</dt><dd>{{ row.raw_state }}</dd></div></dl>
+        {% if row.evidence or row.raw_state != 'NOT EVALUATED' %}<h4>Completed-day and selection evidence</h4><dl class="evidence-list">
+          {% for item in row.evidence_fields if item.key not in ['evaluated_day', 'day_open', 'day_high', 'day_low', 'day_close', 'required_day_bars', 'observed_day_bars', 'first_touch_bar_open_utc', 'first_touch_low', 'historical_threshold_entry_price', 'selection_status', 'blocker_event_date', 'blocked_through_date'] or (item.key in ['evaluated_day', 'day_open', 'day_high', 'day_low', 'day_close', 'required_day_bars', 'observed_day_bars'] and item.key not in card.common_evidence) %}<div><dt>{{ item.label }}</dt><dd>{{ item.value }}</dd></div>{% endfor %}
+          {% if row.selection_status %}<div><dt>Historical selection status</dt><dd>{{ row.selection_status }}</dd></div>{% endif %}
+          {% for key, label in [('blocker_event_date', 'Blocking selected event date'), ('blocked_through_date', 'Blocked through date')] if key in row.evidence %}<div><dt>{{ label }}</dt><dd>{{ row.evidence[key] }}</dd></div>{% endfor %}
+          {% for key, label in [('first_touch_bar_open_utc', 'Historical first-touch 5m bar open (UTC)'), ('first_touch_low', 'Historical first-touch bar low'), ('historical_threshold_entry_price', 'Historical threshold entry level')] if key in row.evidence %}<div><dt>{{ label }}</dt><dd>{{ row.evidence[key] if row.evidence[key] is not none else 'Missing expected evidence' }}</dd></div>{% endfor %}
+          {% if row.raw_state in ['BUY', 'NO BUY'] %}{% for key, label in [('evaluated_day', 'Evaluated completed UTC day'), ('day_open', 'Completed-day open'), ('day_high', 'Completed-day high'), ('day_low', 'Completed-day low'), ('day_close', 'Completed-day close'), ('required_day_bars', 'Required aligned 5m bars'), ('observed_day_bars', 'Observed 5m bars')] if key not in row.evidence %}<div><dt>{{ label }}</dt><dd>Missing expected evidence</dd></div>{% endfor %}{% endif %}
+        </dl>{% else %}<p>No structured result evidence is attached.</p>{% endif %}
+        {% if 'first_touch_bar_open_utc' in row.evidence or 'first_touch_low' in row.evidence or 'historical_threshold_entry_price' in row.evidence %}<p class="small">First-touch and threshold levels are historical evidence, not an actual fill time or a current executable price.</p>{% endif %}
+        <details class="raw-evidence" data-expand-key="dip:raw:{{ row.token }}"><summary>Raw evidence JSON</summary><pre>{{ row.evidence_json }}</pre></details>
+      </div>
+    </details>
+    {% if row.results_href %}<nav class="parameter-links" aria-label="Current research links"><a href="{{ row.results_href }}">Current research result</a><a href="{{ row.detail_href }}">Current exact detail</a><a href="{{ row.trade_viewer_href }}">Current Trade Viewer</a><span class="small">Current artifact may differ from publication</span></nav>{% else %}<span class="small">Current research {{ row.research_state }} · saved live evidence retained</span>{% endif %}
+  </div>
+</article>
+{%- endmacro %}

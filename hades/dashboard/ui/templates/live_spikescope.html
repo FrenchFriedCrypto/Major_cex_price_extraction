@@ -1,0 +1,29 @@
+{% extends "_shell.html" %}
+
+{% block title %}SpikeScope · Hades{% endblock %}
+{% block assets %}
+<link rel="stylesheet" href="/static/tracker_flow.css">
+<script src="/static/live_historical_performance.js" defer></script>
+<script src="/static/tracker_flow.js" defer></script>
+<script src="/static/signal_refresh.js" defer></script>
+<script src="/static/live_spikescope.js" defer></script>
+<script src="/static/live_heading_freshness.js" defer></script>
+{% endblock %}
+{% block body_attributes %}data-view="live-spikescope" data-mode="{{ mode }}" data-workspace="live"{% endblock %}
+{% block skip_label %}Skip to SpikeScope live indicators{% endblock %}
+{% block navigation %}{{ sidebar_navigation('live', research_apps, '', live_apps, 'spikescope', views, '', false) }}{% endblock %}
+{% block breadcrumb %}Portfolio <span>/</span> Signals <span>/</span> SpikeScope{% endblock %}
+{% block content %}
+<main id="content" class="spikescope-live-main">
+    <div class="page-heading spikescope-heading live-app-heading"><div><p class="eyebrow">LIVE APPLICATION · DAILY FIRST-CLOSE-HIT</p><div class="live-app-title-row"><h1>SpikeScope</h1><span id="live-heading-freshness" class="badge spikescope-state {{ live_view.freshness_state }}" aria-label="Freshness state: {{ live_view.application.freshness_label }}">{{ live_view.application.freshness_label }}</span></div><p class="subtitle"><code>{{ live_view.application.methodology_version }}</code> · exact active-shortlist parameters and stored completed-candle evidence.</p></div><div class="live-heading-actions"><a class="button-link" href="/live/summary">← Live Summary</a><button class="icon-button" id="spikescope-reload" title="Reload stored view; does not evaluate">↻ <span>Reload stored view</span></button></div></div>
+    <div class="refresh-line"><span id="spikescope-freshness">Stored view generated {{ live_view.generated_at.isoformat() }}</span><div><span>Display time · Asia/Kuala_Lumpur (UTC+08:00)</span><label class="poll-toggle"><input type="checkbox" id="spikescope-polling" checked> Read-only polling · 30s</label></div></div>
+    <div id="spikescope-error" class="error" role="alert" hidden></div>
+    <div id="spikescope-feedback" class="sr-only" role="status" aria-live="polite"></div>
+    <section id="spikescope-section" data-live-freshness-section aria-label="SpikeScope stored live indicator view" aria-busy="false">
+      {% include "live_spikescope_section.html" %}
+    </section>
+    <footer><span>Active-shortlist scope only<span class="footer-sep">/</span>Stored snapshot evidence</span><span>No orders · no automatic execution</span></footer>
+  </main>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+{% include "_track_preview_dialog.html" %}
+{% endblock %}

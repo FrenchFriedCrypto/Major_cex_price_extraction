@@ -1,0 +1,86 @@
+{% macro state_badge(state, label, prefix='Signal') -%}<span class="badge spikescope-state {{ state }}" aria-label="{{ prefix }} state: {{ label }}">{{ label }}</span>{%- endmacro %}
+{% from "_live_parameter_block.html" import parameter_block %}
+
+<div class="spikescope-view" data-generated-at="{{ live_view.generated_at.isoformat() }}" data-active-job-id="{{ live_view.application.active_job.job_id if live_view.application.active_job else '' }}" data-latest-job-id="{{ live_view.application.latest_attempt.job_id if live_view.application.latest_attempt else '' }}" data-latest-job-status="{{ live_view.application.latest_attempt.status if live_view.application.latest_attempt else '' }}" data-freshness-state="{{ live_view.freshness_state }}" data-freshness-label="{{ live_view.application.freshness_label }}" data-publication-version="{{ live_view.active_shortlist.shortlist_version if live_view.active_shortlist else '' }}">
+  <section class="spikescope-status-strip" aria-label="SpikeScope current status">
+    <div><span>Active shortlist</span><strong>{% if live_view.active_shortlist %}<code title="{{ live_view.active_shortlist.shortlist_version }}">{{ live_view.active_shortlist.shortlist_version_short }}</code>{% else %}None{% endif %}</strong></div>
+    <div><span>Evaluated completed candle</span><strong>{{ live_view.evaluated_completed_candle_date or 'Not evaluated' }}</strong></div>
+    <div><span>Expected completed candle</span><strong>{{ live_view.expected_completed_candle_date }}</strong></div>
+    <div class="spikescope-controls">
+      <button type="button" class="primary run-spikescope-evaluation" data-refresh-endpoint="/api/live/spikescope/refresh" {% if not live_view.application.can_refresh %}disabled aria-describedby="spikescope-refresh-reason"{% endif %}>Run live evaluation</button>
+      {% if live_view.application.active_job and live_view.application.active_job.status in ['pending','running'] %}<button type="button" class="danger-button cancel-spikescope-evaluation" data-cancel-endpoint="/api/live/spikescope/runs/{{ live_view.application.active_job.job_id }}/cancel" data-job-id="{{ live_view.application.active_job.job_id }}">Cancel evaluation</button>{% endif %}
+      {% if not live_view.application.can_refresh %}<span id="spikescope-refresh-reason">{{ live_view.application.refresh_unavailable_reason }}</span>{% endif %}
+    </div>
+  </section>
+
+  {% if live_view.read_error %}<div class="error spikescope-read-error" role="alert"><strong>Stored state is degraded.</strong> {{ live_view.read_error }} Active-shortlist results are withheld when validation is uncertain.</div>{% endif %}
+  {% if live_view.application.latest_attempt_warning %}<div class="live-attempt-warning" role="status"><strong>Latest evaluation needs attention</strong><span>{{ live_view.application.latest_attempt_warning }}</span></div>{% endif %}
+
+  {% if not live_view.active_shortlist %}
+  <section class="spikescope-setup empty" aria-label="SpikeScope setup required"><span>◇</span><h2>Publish an active SpikeScope shortlist</h2><p>Market cards come only from exact parameter identities in the active immutable shortlist. No broader candle or research universe is displayed.</p><a class="button-link" href="/research/spikescope/notes">Open Research Notes / Shortlist →</a></section>
+  {% else %}
+  <section class="metrics spikescope-metrics" aria-label="SpikeScope current counts">
+    <div class="metric"><span class="buy-available-label">BUY Available</span><strong>{{ live_view.actionable_buy_parameter_count }}</strong><p>Fresh active-version results only</p></div>
+    <div class="metric"><span>Actionable BUY markets</span><strong>{{ live_view.actionable_buy_market_count }}</strong><p>Distinct shortlisted symbols</p></div>
+    <div class="metric"><span>Shortlisted parameters</span><strong>{{ live_view.total_shortlisted_parameter_count }}</strong><p>Across {{ live_view.total_shortlisted_market_count }} markets</p></div>
+    <div class="metric"><span>Unavailable parameters</span><strong>{{ live_view.unavailable_parameter_count }}</strong><p>Stored active-version results</p></div>
+  </section>
+
+  <section class="live-published-research" aria-label="Published research performance" data-historical-panel>
+    <div><h2>Published research</h2><p data-historical-summary role="status">Loading closed gross-return performance…</p></div>
+    <button type="button" data-historical-retry hidden>Retry research metrics</button>
+    <details data-expand-key="spikescope:provenance"><summary>Research provenance</summary><dl class="evidence-list" data-historical-provenance><div><dt>Status</dt><dd>Loading…</dd></div></dl></details>
+  </section>
+
+  {% if live_view.freshness_state == 'stale_candle' %}<div class="notice stale-notice"><span class="notice-icon">!</span><div><strong>Historical snapshot only</strong><span>The stored states below are from completed candle {{ live_view.evaluated_completed_candle_date }}. Raw BUY rows remain inspectable but all actionable BUY counts are zero.</span></div></div>{% endif %}
+  {% if live_view.freshness_state == 'inactive_version' %}<div class="notice stale-notice"><span class="notice-icon">!</span><div><strong>Active shortlist has not been evaluated</strong><span>The prior snapshot belongs to another shortlist version. Its results are not merged into these active parameter cards; inspect it through provenance or recent history.</span></div></div>{% endif %}
+
+  <form id="spikescope-filters" class="spikescope-filterbar" action="/live/spikescope" method="get" aria-label="Filter SpikeScope markets and parameters">
+    <label class="search"><input name="q" value="{{ live_view.filters.query }}" type="search" maxlength="80" placeholder="Search market symbol" aria-label="Search market symbol"></label>
+    <label>State<select name="state"><option value="all">All states</option>{% for option in live_view.facets.states %}<option value="{{ option.value }}"{% if live_view.filters.state == option.value %} selected{% endif %}>{{ option.label }}</option>{% endfor %}</select></label>
+    <label>Reason<select name="reason"><option value="all">All reasons</option>{% for option in live_view.facets.reason_codes %}<option value="{{ option.value }}"{% if live_view.filters.reason_code == option.value %} selected{% endif %}>{{ option.label }}</option>{% endfor %}</select></label>
+    <label>Window<select name="window"><option value="">All windows</option>{% for value in live_view.facets.windows %}<option value="{{ value }}"{% if live_view.filters.window_days == value %} selected{% endif %}>{{ value }}d</option>{% endfor %}</select></label>
+    <label>Target<select name="target"><option value="">All targets</option>{% for value in live_view.facets.target_thresholds %}<option value="{{ value }}"{% if live_view.filters.target_return_pct == value %} selected{% endif %}>{{ value|price_display }}%</option>{% endfor %}</select></label>
+    <label>Horizon<select name="horizon"><option value="">All horizons</option>{% for value in live_view.facets.forward_horizons %}<option value="{{ value }}"{% if live_view.filters.forward_days == value %} selected{% endif %}>{{ value }}d</option>{% endfor %}</select></label>
+    <label>Sort<select name="sort"><option value="buy_desc"{% if live_view.filters.sort == 'buy_desc' %} selected{% endif %}>Actionable BUY</option><option value="shortlist_desc"{% if live_view.filters.sort == 'shortlist_desc' %} selected{% endif %}>Shortlist size</option><option value="unavailable_desc"{% if live_view.filters.sort == 'unavailable_desc' %} selected{% endif %}>Unavailable</option><option value="symbol_asc"{% if live_view.filters.sort == 'symbol_asc' %} selected{% endif %}>Symbol A–Z</option></select></label>
+    <button type="submit" class="primary">Apply filters</button><button type="button" id="spikescope-reset">Reset filters</button>
+  </form>
+  <div class="spikescope-filter-summary"><div><strong>{{ live_view.matching_market_count }} of {{ live_view.total_shortlisted_market_count }} markets</strong><span>{{ live_view.matching_parameter_count }} of {{ live_view.total_shortlisted_parameter_count }} parameters match</span>{% if live_view.active_filter_labels %}<div class="filter-chips" aria-label="Active filters">{% for label in live_view.active_filter_labels %}<span>{{ label }}</span>{% endfor %}</div>{% endif %}</div><div class="export-links"><a class="button-link" id="spikescope-export-csv" href="/api/live/spikescope/export?format=csv">Export CSV</a><a class="button-link" id="spikescope-export-json" href="/api/live/spikescope/export?format=json">Export JSON</a></div></div>
+
+  <section class="spikescope-market-grid" aria-label="Active-shortlist markets">
+  {% for card in live_view.market_cards %}
+    <article class="spikescope-market-card {{ card.signal_state }}" data-market-symbol="{{ card.symbol }}">
+      <header class="market-card-head"><div><p class="eyebrow">SHORTLISTED MARKET</p><h2>{{ card.symbol }}</h2><p>{{ card.shortlisted_parameter_count }} shortlisted · {{ card.matching_parameter_count }} matching parameters</p></div><div class="live-card-badges">{{ state_badge(card.signal_state, card.signal_label) }}{{ state_badge(card.operational_state, card.operational_label, 'Operational') }}</div></header>
+      <div class="market-buy-count"><span class="buy-available-label">BUY Available</span><strong>{{ card.actionable_buy_parameter_count }}</strong></div>
+      <div class="market-state-distribution" role="img" aria-label="{{ card.raw_buy_parameter_count }} BUY, {{ card.no_buy_parameter_count }} NO BUY, {{ card.unavailable_parameter_count }} unavailable, {{ card.not_evaluated_parameter_count }} not evaluated">
+        <div><span>BUY</span><meter min="0" max="{{ card.shortlisted_parameter_count }}" value="{{ card.raw_buy_parameter_count }}">{{ card.raw_buy_parameter_count }}</meter><strong>{{ card.raw_buy_parameter_count }}</strong></div>
+        <div><span>NO BUY</span><meter min="0" max="{{ card.shortlisted_parameter_count }}" value="{{ card.no_buy_parameter_count }}">{{ card.no_buy_parameter_count }}</meter><strong>{{ card.no_buy_parameter_count }}</strong></div>
+        <div><span>Unavailable</span><meter min="0" max="{{ card.shortlisted_parameter_count }}" value="{{ card.unavailable_parameter_count }}">{{ card.unavailable_parameter_count }}</meter><strong>{{ card.unavailable_parameter_count }}</strong></div>
+      </div>
+      <dl class="market-facts">
+        <div><dt>Market type</dt><dd>Futures · daily</dd></div><div><dt>Completed candle</dt><dd>{{ card.evaluated_completed_candle_date or 'See parameters' }}</dd></div>
+        <div><dt>Latest close</dt><dd>{{ card.latest_close|price_display if card.latest_close is not none else 'See parameters' }}</dd></div>
+        <div><dt>Snapshot freshness</dt><dd>{{ card.freshness_label }}</dd></div><div><dt>Market input</dt><dd>{{ card.input_freshness_label }}</dd></div>
+        <div><dt>Overlap suppressed</dt><dd>{{ card.overlap_suppressed_parameter_count }}</dd></div><div><dt>Not triggered</dt><dd>{{ card.not_triggered_parameter_count }}</dd></div>
+      </dl>
+      <details class="market-ranges" data-expand-key="spikescope:ranges:{{ card.symbol }}"><summary>Parameter ranges</summary><p>Windows {{ card.windows|join(', ') }}d · Targets {% for value in card.target_thresholds %}{{ value|price_display }}%{{ ', ' if not loop.last }}{% endfor %} · Horizons {{ card.forward_horizons|join(', ') }}d</p></details>
+      <details class="market-parameter-details" data-expand-key="spikescope:market:{{ card.symbol }}"><summary>Inspect {{ card.matching_parameter_count }} parameter results</summary>
+      <div class="live-parameter-list">{% for row in card.parameters %}{{ parameter_block(row, live_view.current_snapshot.job_id if live_view.current_snapshot and live_view.current_snapshot.results_attached_to_active_cards else none) }}{% endfor %}</div>
+    </details>
+    </article>
+  {% else %}
+    <div class="empty no-filter-matches"><span>⌕</span><h2>No shortlisted markets match these filters</h2><p>The active shortlist is unchanged. Reset filters to restore all {{ live_view.total_shortlisted_market_count }} shortlisted markets.</p><button type="button" class="button-link reset-filters-inline">Reset filters</button></div>
+  {% endfor %}
+  </section>
+  {% endif %}
+
+  <section class="spikescope-audit-grid" aria-label="SpikeScope provenance and recent evaluation history">
+    <article class="panel snapshot-provenance"><div class="panel-head"><h2>Snapshot provenance</h2>{% if live_view.current_snapshot %}<a href="{{ live_view.current_snapshot.snapshot_href }}">Raw validated snapshot JSON</a>{% endif %}</div>
+      {% if live_view.current_snapshot %}<dl class="data-list"><div><dt>Current pointer job</dt><dd class="mono">{{ live_view.current_snapshot.job_id }}</dd></div><div><dt>Snapshot run</dt><dd class="mono">{{ live_view.current_snapshot.snapshot_run_id }}</dd></div><div><dt>Snapshot shortlist version</dt><dd><code title="{{ live_view.current_snapshot.shortlist_version }}">{{ live_view.current_snapshot.shortlist_version_short }}</code></dd></div><div><dt>Methodology</dt><dd>{{ live_view.current_snapshot.methodology_version }}</dd></div><div><dt>Completion</dt><dd>{{ live_view.current_snapshot.completion_status }}</dd></div><div><dt>Calculated</dt><dd><time datetime="{{ live_view.current_snapshot.calculated_at.isoformat() }}">{{ live_view.current_snapshot.calculated_at.isoformat() }}</time></dd></div><div><dt>Attached to active cards</dt><dd>{{ 'Yes' if live_view.current_snapshot.results_attached_to_active_cards else 'No · historical provenance only' }}</dd></div></dl>{% else %}<div class="empty compact-empty"><h3>No complete current snapshot</h3><p>Active parameters remain Not evaluated until an explicit evaluation publishes a complete snapshot.</p></div>{% endif %}
+      {% if live_view.active_shortlist %}<details class="shortlist-provenance"><summary>Active shortlist provenance</summary><dl class="data-list"><div><dt>Version</dt><dd><code title="{{ live_view.active_shortlist.shortlist_version }}">{{ live_view.active_shortlist.shortlist_version_short }}</code></dd></div><div><dt>Created</dt><dd><time datetime="{{ live_view.active_shortlist.created_at.isoformat() }}">{{ live_view.active_shortlist.created_at.isoformat() }}</time></dd></div><div><dt>Source artifact SHA-256</dt><dd><code>{{ live_view.active_shortlist.source_artifact_sha256 }}</code></dd></div><div><dt>Source schema</dt><dd>{{ live_view.active_shortlist.source_artifact_schema_version }}</dd></div><div><dt>Source generated</dt><dd><time datetime="{{ live_view.active_shortlist.source_artifact_generated_at.isoformat() }}">{{ live_view.active_shortlist.source_artifact_generated_at.isoformat() }}</time></dd></div></dl></details>{% endif %}
+    </article>
+    <article class="panel recent-live-history"><div class="panel-head"><h2>Recent evaluations</h2><span>{{ live_view.recent_history.total }} stored jobs</span></div>
+      {% for job in live_view.recent_history.jobs %}<details class="history-job" data-expand-key="job:{{ job.job_id }}"><summary><span>{{ job.outcome_label }}</span><time datetime="{{ job.requested_at.isoformat() }}">{{ job.requested_at.isoformat() }}</time></summary><dl class="data-list compact"><div><dt>Job ID</dt><dd class="mono">{{ job.job_id }}</dd></div><div><dt>Status</dt><dd>{{ job.status }}</dd></div><div><dt>Requested</dt><dd><time datetime="{{ job.requested_at.isoformat() }}">{{ job.requested_at.isoformat() }}</time></dd></div><div><dt>Started</dt><dd>{% if job.started_at %}<time datetime="{{ job.started_at.isoformat() }}">{{ job.started_at.isoformat() }}</time>{% else %}Not started{% endif %}</dd></div><div><dt>Ended</dt><dd>{% if job.ended_at %}<time datetime="{{ job.ended_at.isoformat() }}">{{ job.ended_at.isoformat() }}</time>{% else %}Not ended{% endif %}</dd></div><div><dt>Duration</dt><dd>{{ '%.3fs'|format(job.duration_seconds) if job.duration_seconds is not none else 'Unavailable' }}</dd></div><div><dt>Shortlist</dt><dd><code title="{{ job.shortlist_version }}">{{ job.shortlist_version_short }}</code></dd></div><div><dt>Snapshot completion</dt><dd>{{ job.snapshot_completion_status or 'No valid snapshot' }}</dd></div><div><dt>Became current</dt><dd>{{ 'Yes' if job.promoted_as_current else 'No' }}{{ ' · current pointer' if job.is_current_snapshot else '' }}</dd></div>{% if job.not_promoted_reason %}<div><dt>Not promoted</dt><dd>{{ job.not_promoted_reason }}</dd></div>{% endif %}{% if job.error %}<div><dt>Process/error detail</dt><dd>{{ job.error }}</dd></div>{% endif %}{% if job.snapshot_run_id %}<div><dt>Snapshot run</dt><dd class="mono">{{ job.snapshot_run_id }}</dd></div>{% endif %}</dl>{% if job.snapshot_href %}<a href="{{ job.snapshot_href }}">Open validated snapshot JSON →</a>{% endif %}</details>{% else %}<div class="empty compact-empty"><h3>No evaluation history</h3><p>Opening or polling this page never creates a job.</p></div>{% endfor %}
+    </article>
+  </section>
+</div>

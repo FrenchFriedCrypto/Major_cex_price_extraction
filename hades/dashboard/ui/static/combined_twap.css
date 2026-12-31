@@ -1,0 +1,22 @@
+﻿/* Combined TWAP uses the shared Hades shell and table tokens. */
+.combined-twap .table-scroll,
+.combined-twap > table {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.combined-twap > table { display: block; }
+.combined-twap .table-scroll table { min-width: 820px; }
+.combined-twap form { margin-block: var(--space-3, 12px); }
+.combined-twap form:not(.filterbar) { display: grid; gap: 8px; max-width: 720px; }
+.combined-twap form:not(.filterbar) label { display: grid; gap: 4px; }
+.combined-twap input, .combined-twap textarea { min-width: 0; max-width: 100%; }
+.combined-twap textarea { min-height: 100px; resize: vertical; }
+.combined-twap td, .combined-twap dd { overflow-wrap: anywhere; }
+.combined-twap dl { display: grid; grid-template-columns: minmax(120px, 1fr) 2fr; gap: 6px 12px; }
+.combined-twap dl dd { margin: 0; }
+.combined-twap .viewer-chart-wrap { min-height: 320px; }
+@media (max-width: 650px) {
+  .combined-twap dl { grid-template-columns: 1fr; }
+  .combined-twap .filterbar { flex-wrap: wrap; }
+  .combined-twap .table-scroll { max-width: calc(100vw - 36px); }
+}
